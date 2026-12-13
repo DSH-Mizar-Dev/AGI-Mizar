@@ -12,22 +12,29 @@ Linux 版不单独维护一套前端。`agi-daemon` 内嵌的 React 应用就是
 
 它不安装 relay，不改 nginx，也不碰系统级服务；API 默认只监听 `127.0.0.1`。
 
-## 公测包（beta）
+## 发布包（正式 / 公测）
 
-`scripts/package-linux.sh` 会产出两个文件（同目录附 `SHA256SUMS` 和 `RELEASE-NOTES.md`）：
+`scripts/package-linux.sh` 默认产出**正式包**；需要公测版时才显式加 `--beta N`
+（N 为正整数）。每次产出两个文件（同目录附 `SHA256SUMS` 和 `RELEASE-NOTES.md`）：
 
-- `agi-mizar-<version>-beta.<n>-linux-x86_64.tar.gz`：解压后运行
+- `agi-mizar-<version>-linux-x86_64.tar.gz`：解压后运行
   `./scripts/linux/install-webui.sh`，安装到当前用户；
-- `agi-mizar_<version>~beta.<n>_amd64.deb`：`sudo apt install ./agi-mizar_*.deb`，
+- `agi-mizar_<version>_amd64.deb`：`sudo apt install ./agi-mizar_*.deb`，
   装到 `/usr/lib/agi-mizar`，并注册 `/usr/bin/agi-mizar-web`、桌面菜单和
   `/usr/lib/systemd/user/agi-mizar-web.service`。
+
+`--beta N` 产出公测包，文件名和 deb 版本带 `beta.N`：
+`agi-mizar-<version>-beta.<n>-linux-x86_64.tar.gz`、
+`agi-mizar_<version>~beta.<n>_amd64.deb`。deb 的 `Version` 与文件名一致
+（正式 `0.3.1`，公测 `0.3.1~beta.1`）；`~` 在 Debian 版本比较里低于空串，
+所以同号正式版比公测版新，apt 可以直接从公测升级到正式版。
 
 `.deb` 的 systemd 用户服务不会在系统级 `postinst` 里启动；**第一次点桌面菜单或运行
 `agi-mizar-web open`** 时，helper 会创建 `~/.config/agi-mizar/web.env`（0600，生成稳定
 token）、执行 `systemctl --user daemon-reload`、启用并启动服务，然后打开浏览器。便携包
 的 `install-webui.sh` 则会直接完成同样的注册。
 
-公测包未签名；运行前先 `sha256sum -c SHA256SUMS`。DSH 与 `dsh-mizar` 插件不打进包里，
+两种包都未签名；运行前先 `sha256sum -c SHA256SUMS`。DSH 与 `dsh-mizar` 插件不打进包里，
 按下方依赖单独安装。
 
 `.deb` 的 `Depends` 里声明的 glibc 下限是**从构建出的二进制里读出来的**（`objdump -T` 里的
@@ -63,12 +70,14 @@ scripts/linux/install-webui.sh --build
 `--build` 会依次构建 `ui/dist`（必须在前，daemon 用 `rust-embed` 把它编译进二进制）和
 `agi-daemon`；也可以先手动构建，再传 `--binary target/release/agi-daemon`。
 
-公测包构建与冒烟测试：
+正式包构建与冒烟测试：
 
 ```sh
-scripts/package-linux.sh --beta 1 --out ../../release/linux-beta
+scripts/package-linux.sh --out ../../release/linux-0.3.1
 scripts/linux/smoke-test.sh --binary target/release/agi-daemon
 ```
+
+公测包加 `--beta N` 显式打开：`scripts/package-linux.sh --beta 1 --out ../../release/linux-beta`。
 
 包版本默认取 `Cargo.toml` 的 `version`；需要覆盖时才加 `--version X.Y.Z`。
 

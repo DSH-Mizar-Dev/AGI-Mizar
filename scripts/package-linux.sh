@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build the public-beta Linux artifacts: a portable tarball and a Debian package.
+# Build the Linux artifacts: a portable tarball and a Debian package.
 #
 # The binary is the same headless kernel the desktop app uses; both artifacts
 # register the browser UI (systemd user unit + desktop entry) and the launcher
@@ -8,15 +8,18 @@
 # a service on the build machine.
 #
 # Usage:
-#   scripts/package-linux.sh [--version X.Y.Z] [--beta 1]
+#   scripts/package-linux.sh [--version X.Y.Z] [--beta N]
 #                            [--out DIR] [--skip-ui] [--skip-build]
 #
-# --version defaults to Cargo.toml. The .deb's glibc floor is read from the built
-# binary, so an artifact built on a newer distro declares the newer floor.
+# --version defaults to Cargo.toml. Without --beta the artifacts are the formal
+# release (agi-mizar-<version>); --beta N (N a positive integer) builds the
+# opt-in public beta (agi-mizar-<version>-beta.<n>). The .deb's glibc floor is
+# read from the built binary, so an artifact built on a newer distro declares
+# the newer floor.
 #
 # Output:
-#   agi-mizar-<version>-beta.<n>-linux-<arch>.tar.gz
-#   agi-mizar_<version>~beta.<n>_<debarch>.deb
+#   agi-mizar-<version>[-beta.<n>]-linux-<arch>.tar.gz
+#   agi-mizar_<version>[~beta.<n>]_<debarch>.deb
 #   SHA256SUMS
 #   RELEASE-NOTES.md
 #
@@ -40,19 +43,31 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-BETA=1
+BETA=""
 OUT_DIR="${AGI_MIZAR_OUT:-$REPO_ROOT/target/linux-package}"
 SKIP_UI=0
 SKIP_BUILD=0
 
+beta_needs_number() {
+  echo "package-linux: --beta needs a positive integer (e.g. --beta 1)" >&2
+  exit 2
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version) VERSION="${2:?--version needs a value}"; shift 2 ;;
-    --beta) BETA="${2:?--beta needs a number}"; shift 2 ;;
+    --beta)
+      BETA="${2-}"
+      case "$BETA" in
+        ''|*[!0-9]*) beta_needs_number ;;
+      esac
+      [ "$BETA" -ge 1 ] 2>/dev/null || beta_needs_number
+      shift 2
+      ;;
     --out) OUT_DIR="${2:?--out needs a directory}"; shift 2 ;;
     --skip-ui) SKIP_UI=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "package-linux: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -66,8 +81,16 @@ case "$OUT_DIR" in
 esac
 mkdir -p "$OUT_DIR"
 
-RELEASE_VERSION="${VERSION}-beta.${BETA}"
-DEB_VERSION="${VERSION}~beta.${BETA}"
+RELEASE_VERSION="$VERSION"
+DEB_VERSION="$VERSION"
+CHANNEL="release"
+DESCRIPTION_SUFFIX=""
+if [ -n "$BETA" ]; then
+  RELEASE_VERSION="${VERSION}-beta.${BETA}"
+  DEB_VERSION="${VERSION}~beta.${BETA}"
+  CHANNEL="public beta"
+  DESCRIPTION_SUFFIX=" (public beta)"
+fi
 COMMIT="${AGI_MIZAR_COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 case "$(uname -m)" in
   x86_64|amd64) ARCH=x86_64; DEB_ARCH=amd64 ;;
@@ -119,7 +142,7 @@ install -m 0644 LICENSE "$STAGE/LICENSE"
 cat > "$STAGE/README.md" <<EOF
 # AGI Mizar $RELEASE_VERSION (Linux $ARCH)
 
-Portable public beta. The kernel is the same one the macOS/Windows app uses;
+Portable $CHANNEL build. The kernel is the same one the macOS/Windows app uses;
 the browser UI is the same React application.
 
 ## Install (per user)
@@ -158,7 +181,7 @@ agi-mizar-web url
 
 Keeps \`~/.agi-mizar\` data and the config file.
 
-This is an unsigned public beta. Verify \`SHA256SUMS\` before running.
+This $CHANNEL build is unsigned. Verify \`SHA256SUMS\` before running.
 EOF
 
 tar --owner=0 --group=0 -czf "$OUT_DIR/agi-mizar-$RELEASE_VERSION-linux-$ARCH.tar.gz" \
@@ -237,7 +260,7 @@ Installed-Size: $INSTALLED_SIZE
 Maintainer: AGI Mizar <noreply@shirazu-nagisa.com>
 Homepage: https://dsh-mizar.shirazu-nagisa.com
 Depends: libc6 (>= $GLIBC_MIN), libgcc-s1, curl
-Description: AGI Mizar browser UI and headless kernel (public beta)
+Description: AGI Mizar browser UI and headless kernel$DESCRIPTION_SUFFIX
  The same React UI and kernel used by the AGI Mizar desktop app, packaged
  as a per-user Linux Web UI. It registers a systemd user service and a
  desktop entry; the first launch creates the per-user config and opens the
@@ -256,7 +279,7 @@ rm -f "$OUT_DIR/control.tar.gz" "$OUT_DIR/data.tar.gz" "$OUT_DIR/debian-binary"
 rm -rf "$DEB_ROOT" "$STAGE"
 
 cat > "$OUT_DIR/RELEASE-NOTES.md" <<EOF
-# AGI Mizar $RELEASE_VERSION — Linux public beta
+# AGI Mizar $RELEASE_VERSION — Linux $CHANNEL
 
 - Artifact: \`agi-mizar-$RELEASE_VERSION-linux-$ARCH.tar.gz\`
 - Debian: \`agi-mizar_${DEB_VERSION}_${DEB_ARCH}.deb\`
@@ -265,7 +288,7 @@ cat > "$OUT_DIR/RELEASE-NOTES.md" <<EOF
 - Requires: glibc >= $GLIBC_MIN
 - License: GPL-3.0-only
 
-This is an unsigned public beta. The portable tarball is the supported path;
+This $CHANNEL build is unsigned. The portable tarball is the supported path;
 the .deb installs the same files under \`/usr/lib/agi-mizar\` and
 \`/usr/bin/agi-mizar-web\`. DSH and \`dsh-mizar\` are prerequisites, not bundled.
 

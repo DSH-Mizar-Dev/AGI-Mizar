@@ -145,6 +145,11 @@ order of preference:
 that value was wrong for a binary built on glibc 2.41, which apt would install
 on Ubuntu 22.04 and then fail to start.
 
+The script now defaults to the formal artifact
+(`agi-mizar-<version>-linux-<arch>.tar.gz`, `agi-mizar_<version>_<debarch>.deb`);
+the public beta is opt-in with `--beta N`, which appends `-beta.N` to the
+tarball and `~beta.N` to the `.deb` name and `Version`.
+
 `scripts/package-linux.sh --out` accepts an absolute or relative path now; the
 packaging steps `cd` into staging directories, so a relative path used to fail
 with `tar: dist/control.tar.gz: No such file` (fixed in `a84b9f4`).
