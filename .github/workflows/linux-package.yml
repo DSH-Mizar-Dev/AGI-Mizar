@@ -1,13 +1,21 @@
 name: Linux package
 
-# One-off: the Linux artifacts had to be built off the release branch's tag on a
-# runner instead of the usual test machine. Produces the same two files
-# `scripts/package-linux.sh` always does (portable tarball + .deb) and uploads
-# them as a workflow artifact for the release step to attach.
+# Builds the Linux artifacts (portable tarball + .deb) on demand from any ref.
+# `ubuntu-22.04` is deliberate: it is the oldest glibc baseline GitHub still
+# offers (≈2.35), and the .deb's `libc6` floor is read from the built binary, so
+# building here keeps the artifact installable on older distros. Built on a
+# newer host, the same script would declare a newer floor.
 on:
   workflow_dispatch:
-  push:
-    branches: [release/0.2.1-linux]
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   package:
@@ -15,7 +23,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: v0.2.1
+          # The expression keeps tags and commits working when the input is
+          # empty, unlike `inputs.ref` alone which would fall back to the ref
+          # the dispatch event was created for.
+          ref: ${{ inputs.ref || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the headless kernel and package it
         run: |
@@ -24,7 +35,7 @@ jobs:
           # deb members, so a relative --out lands in the wrong place.
           ./scripts/package-linux.sh --skip-ui --out "$PWD/dist"
       - name: Show what was built
-        run: ls -la dist && cat dist/SHA256SUMS
+        run: ls -la dist && cat dist/SHA256SUMS && cat dist/RELEASE-NOTES.md
       - uses: actions/upload-artifact@v4
         with:
           name: linux-package

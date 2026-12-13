@@ -121,18 +121,29 @@ then refused, which users experience as "downloads but never installs".
 
 The workflow above builds macOS and Windows only. Linux is packaged separately
 by `scripts/package-linux.sh` (portable tarball + `.deb` of the headless
-kernel), because it is the *daemon* that ships there, not the desktop bundle.
+kernel), normally through the manually dispatched `linux-package.yml`, because
+it is the *daemon* that ships there, not the desktop bundle.
 
 **Do not run that build on a relay host.** It was done that way for v0.2.0 and
 v0.2.1; on the 3.6 GB box the release build swapped until sshd and the relay it
 also serves stopped answering, taking the free relay down with it. Options, in
 order of preference:
 
-1. a GitHub Actions runner (v0.2.1 used a one-off `linux-package.yml` on
-   `ubuntu-22.04`; the binary needs glibc ≥ 2.35 there), or
+1. the `linux-package.yml` workflow: dispatch it from `main` (or any tag) with
+   `ubuntu-22.04` as the runner. It is no longer pinned to a branch or a tag;
+   the older runner is the point, because the `.deb`'s glibc floor is derived
+   from the binary that was built (≈2.35 on 22.04), and a release build on a
+   current distro would declare ≈2.39 and refuse to install on older ones. The
+   tarball and `.deb` come back as the `linux-package` artifact.
 2. a dedicated build machine, or
 3. the relay host only with an added swap file and `CARGO_BUILD_JOBS=1`, off
    peak hours.
+
+`scripts/package-linux.sh` reads the highest `GLIBC_x.y` the binary requires
+(`objdump -T`, `strings` as fallback) and writes it into both the `.deb`'s
+`Depends: libc6 (>= …)` and `RELEASE-NOTES.md`. It no longer hardcodes 2.34:
+that value was wrong for a binary built on glibc 2.41, which apt would install
+on Ubuntu 22.04 and then fail to start.
 
 `scripts/package-linux.sh --out` accepts an absolute or relative path now; the
 packaging steps `cd` into staging directories, so a relative path used to fail
@@ -325,7 +336,8 @@ node --test scripts/updater-json.test.mjs
   regenerate `latest.json`.
 - **No Linux release artifact yet**: `scripts/package-linux.sh` exists for local
   Linux builds and `scripts/updater-json.mjs` accepts `linux-x86_64`, but the
-  workflow has no Linux job, so released `latest.json` files have no Linux entry.
+  release workflow has no Linux job (`linux-package.yml` only uploads a manual
+  workflow artifact), so released `latest.json` files have no Linux entry.
 - **CI-only behaviour**: the workflow's macOS/Windows steps cannot be executed on
   this workstation. They were validated statically (actionlint, YAML parse,
   every `run:` block parsed with `bash -n` / the PowerShell parser); the real

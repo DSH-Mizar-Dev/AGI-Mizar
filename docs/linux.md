@@ -30,11 +30,23 @@ token）、执行 `systemctl --user daemon-reload`、启用并启动服务，然
 公测包未签名；运行前先 `sha256sum -c SHA256SUMS`。DSH 与 `dsh-mizar` 插件不打进包里，
 按下方依赖单独安装。
 
+`.deb` 的 `Depends` 里声明的 glibc 下限是**从构建出的二进制里读出来的**（`objdump -T` 里的
+最高 `GLIBC_x.y`，没有 binutils 时退回 `strings`），不是写死的常量：在 Debian 13 / glibc 2.41
+这类新发行版上构建，包就会声明更高的下限（例如 `libc6 (>= 2.39)`），apt 会在老发行版上拒绝
+安装，而不是装上去再启动失败。要在老发行版上出包，请在更老的 glibc 基线上构建
+（`ubuntu-22.04` runner 约得 2.35）。
+
 ## 依赖
 
 - Linux + systemd（用户实例；`systemctl --user` 可用）
 - `curl`、`xdg-open`（或 `gio open`）
-- DSH CLI 和 `dsh-mizar` 插件（DSH 引擎需要；没有时 Web UI 能打开，但 DSH 显示未连接）
+- DSH CLI 和 `dsh-mizar` 插件（DSH 引擎需要；没有时 Web UI 能打开，但 DSH 显示未连接）：
+
+  ```sh
+  npm i -g @deepseek-ai/dsh@0.2.2-rc.5
+  dsh plugin --profile web add dsh-mizar@0.9.3
+  ```
+
 - 构建时需要 Rust 与 Node/npm
 
 ## 构建并安装
@@ -54,12 +66,17 @@ scripts/linux/install-webui.sh --build
 公测包构建与冒烟测试：
 
 ```sh
-scripts/package-linux.sh --version 0.1.2 --beta 1 --out ../../release/linux-beta-0.1.2
+scripts/package-linux.sh --beta 1 --out ../../release/linux-beta
 scripts/linux/smoke-test.sh --binary target/release/agi-daemon
 ```
 
+包版本默认取 `Cargo.toml` 的 `version`；需要覆盖时才加 `--version X.Y.Z`。
+
 冒烟测试不需要 systemd 或 root：临时 HOME/端口启动 kernel，检查 UI 页面、无认证 401、
 `/launch` 的 HttpOnly/SameSite cookie、cookie 访问 200、开放重定向被挡、logout 204。
+
+测试范围：`agi-app` 是 Tauri 外壳（只有 macOS / Windows 打包用到），所以 Linux 验证跑
+`cargo test/clippy --workspace --exclude agi-app`；Linux 实际交付物是 `agi-daemon` + `ui/dist`。
 
 默认安装位置：
 

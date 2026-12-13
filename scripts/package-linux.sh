@@ -8,8 +8,11 @@
 # a service on the build machine.
 #
 # Usage:
-#   scripts/package-linux.sh [--version 0.1.2] [--beta 1]
+#   scripts/package-linux.sh [--version X.Y.Z] [--beta 1]
 #                            [--out DIR] [--skip-ui] [--skip-build]
+#
+# --version defaults to Cargo.toml. The .deb's glibc floor is read from the built
+# binary, so an artifact built on a newer distro declares the newer floor.
 #
 # Output:
 #   agi-mizar-<version>-beta.<n>-linux-<arch>.tar.gz
@@ -18,6 +21,20 @@
 #   RELEASE-NOTES.md
 #
 set -euo pipefail
+
+# Highest GLIBC_x.y the binary requires. Objdump is authoritative; strings is a
+# fallback for build hosts without binutils. Over-declaring is safe (apt refuses
+# an install that would break); under-declaring is the bug this prevents.
+glibc_requirement() {
+  local bin="$1" max=""
+  if command -v objdump >/dev/null 2>&1; then
+    max="$(objdump -T "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n 1 || true)"
+  fi
+  if [ -z "$max" ]; then
+    max="$(strings -a "$bin" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n 1 || true)"
+  fi
+  printf '%s\n' "${max:-2.39}"
+}
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -35,7 +52,7 @@ while [ "$#" -gt 0 ]; do
     --out) OUT_DIR="${2:?--out needs a directory}"; shift 2 ;;
     --skip-ui) SKIP_UI=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "package-linux: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -73,6 +90,11 @@ if [ "$SKIP_BUILD" = 0 ]; then
 fi
 [ -f ui/dist/index.html ] || { echo "package-linux: ui/dist is missing; run npm --prefix ui run build" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "package-linux: no release daemon at $BIN" >&2; exit 1; }
+
+# The .deb must not promise a glibc older than the binary actually needs: apt
+# would install it on a distro where the daemon then fails to start. Detect the
+# floor from what was built rather than hardcoding the maintainer's glibc.
+GLIBC_MIN="$(glibc_requirement "$BIN")"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
@@ -116,8 +138,8 @@ No root, relay or nginx changes.
 
 - Linux with systemd user session, \`curl\`, and \`xdg-open\` (or \`gio open\`).
 - DSH CLI + \`dsh-mizar\` plugin for the DSH engine:
-  \`npm i -g @deepseek-ai/dsh@0.2.1-rc.2\` then
-  \`dsh plugin --profile web add dsh-mizar@0.9.0\`.
+  \`npm i -g @deepseek-ai/dsh@0.2.2-rc.5\` then
+  \`dsh plugin --profile web add dsh-mizar@0.9.3\`.
   Without them the UI opens but DSH is disconnected.
 
 ## Headless
@@ -214,7 +236,7 @@ Architecture: $DEB_ARCH
 Installed-Size: $INSTALLED_SIZE
 Maintainer: AGI Mizar <noreply@shirazu-nagisa.com>
 Homepage: https://dsh-mizar.shirazu-nagisa.com
-Depends: libc6 (>= 2.34), libgcc-s1, curl
+Depends: libc6 (>= $GLIBC_MIN), libgcc-s1, curl
 Description: AGI Mizar browser UI and headless kernel (public beta)
  The same React UI and kernel used by the AGI Mizar desktop app, packaged
  as a per-user Linux Web UI. It registers a systemd user service and a
@@ -240,6 +262,7 @@ cat > "$OUT_DIR/RELEASE-NOTES.md" <<EOF
 - Debian: \`agi-mizar_${DEB_VERSION}_${DEB_ARCH}.deb\`
 - Commit: \`$COMMIT\`
 - Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+- Requires: glibc >= $GLIBC_MIN
 - License: GPL-3.0-only
 
 This is an unsigned public beta. The portable tarball is the supported path;
