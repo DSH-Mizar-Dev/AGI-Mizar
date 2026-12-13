@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { DshPluginView, Kernel } from '../api'
-import { DSH_PLUGIN_COMMAND, DSH_PLUGIN_VERSION } from '../engines'
+import { DSH_PLUGIN_VERSION, dshPluginCommand } from '../engines'
 import { CheckIcon, Spinner } from '../icons'
 import { Button } from './ui/button'
 import { cn, failureMessage } from '../lib/utils'
@@ -25,7 +25,7 @@ export function DshPluginHint({
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(DSH_PLUGIN_COMMAND)
+      await navigator.clipboard.writeText(dshPluginCommand())
       setCopied('done')
     } catch {
       setCopied('failed')
@@ -74,7 +74,7 @@ export function DshPluginHint({
         ) : null}
       </div>
       <code className="selectable mt-2 block break-all mz-border px-2.5 py-1.5 text-[12px] leading-5 text-foreground">
-        {DSH_PLUGIN_COMMAND}
+        {dshPluginCommand()}
       </code>
       {result === null ? null : (
         <p className="mt-2 text-[12px] leading-5 text-foreground" aria-live="polite">

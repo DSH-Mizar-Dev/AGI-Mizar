@@ -9,13 +9,51 @@ import type { EngineId } from './api'
  */
 
 /**
- * The plugin the desktop host speaks to inside DSH.
+ * The oldest plugin this window can use.
  *
- * Kept in step with `DSH_PLUGIN_MIN_VERSION` in `agi-protocol/src/api.rs`: the
+ * Mirrors `DSH_PLUGIN_MIN_VERSION` in `crates/agi-protocol/src/api.rs`: the
  * kernel uses its copy to decide whether an installed plugin is compatible and
- * the window uses this one before the first snapshot arrives.
+ * the window uses this one before the first snapshot arrives. This is a floor,
+ * not the version to install — see `DSH_PLUGIN_INSTALL_VERSION`.
  */
 export const DSH_PLUGIN_VERSION = '0.9.0'
+
+/** The version the printed install command asks npm for. */
+export const DSH_PLUGIN_INSTALL_VERSION = '0.9.3'
+
+/** The three desktops the shell reports on `<html data-platform>`. */
+export type UiPlatform = 'macos' | 'windows' | 'linux'
+
+/**
+ * Which desktop this page is running on, in a form that also works in a test.
+ *
+ * The shell paints the answer before React mounts; a page opened in a browser
+ * outside the shell only has its user agent, and a Node test has neither, which
+ * is why the last resort is `linux` rather than a throw.
+ */
+export function currentPlatform(): UiPlatform {
+  if (typeof document !== 'undefined') {
+    const painted = document.documentElement?.dataset.platform
+    if (painted === 'macos' || painted === 'windows' || painted === 'linux') return painted
+  }
+  if (typeof navigator !== 'undefined') {
+    const agent = navigator.userAgent
+    if (agent.includes('Windows')) return 'windows'
+    if (agent.includes('Macintosh') || agent.includes('Mac OS X')) return 'macos'
+  }
+  return 'linux'
+}
+
+/**
+ * The DSH profile the plugin belongs in.
+ *
+ * DSH's desktop app owns `desktop`; on Linux the harness is driven through
+ * `dsh web`, whose profile is `web`, so a command copied from the window has to
+ * name the profile the person actually has.
+ */
+export function dshPluginProfile(platform: UiPlatform): 'web' | 'desktop' {
+  return platform === 'linux' ? 'web' : 'desktop'
+}
 
 /**
  * What a person pastes into the DSH terminal to add it.
@@ -24,8 +62,9 @@ export const DSH_PLUGIN_VERSION = '0.9.0'
  * fallback that installed from a GitHub tag would be a second, differently
  * upgraded copy of the plugin.
  */
-export const DSH_PLUGIN_COMMAND =
-  'dsh plugin --profile desktop add dsh-mizar@0.9.0'
+export function dshPluginCommand(platform: UiPlatform = currentPlatform()): string {
+  return `dsh plugin --profile ${dshPluginProfile(platform)} add dsh-mizar@${DSH_PLUGIN_INSTALL_VERSION}`
+}
 
 /** One line each: what to install before this window can use the agent. */
 export const ENGINE_INSTALL_HINTS: Record<EngineId, string> = {

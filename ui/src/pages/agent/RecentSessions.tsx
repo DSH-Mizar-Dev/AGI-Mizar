@@ -74,6 +74,14 @@ export function RecentSessions({
     onFocusSessionConsumed?.()
   }, [focusSession, onFocusSessionConsumed])
 
+  /** Open this session's transcript, or close it if it is already open. */
+  function toggle(sessionKey: string) {
+    setOpen(open === sessionKey ? null : sessionKey)
+    setDraft('')
+    setSendError(null)
+    setForkError(null)
+  }
+
   async function send(session: Session) {
     const text = draft.trim()
     if (text === '' || sending) return
@@ -151,9 +159,14 @@ export function RecentSessions({
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="min-w-0 truncate text-sm font-medium">
+                        <button
+                          type="button"
+                          aria-expanded={expanded}
+                          className="min-w-0 cursor-pointer truncate text-left text-sm font-medium underline-offset-2 hover:underline"
+                          onClick={() => toggle(session.key)}
+                        >
                           {session.title?.trim() || '未命名会话'}
-                        </span>
+                        </button>
                         {source === null ? null : (
                           <Badge variant="secondary" size="sm">
                             {source}
@@ -193,12 +206,7 @@ export function RecentSessions({
                             size="sm"
                             aria-expanded={expanded}
                             className={expanded ? 'bg-accent' : undefined}
-                            onClick={() => {
-                              setOpen(expanded ? null : session.key)
-                              setDraft('')
-                              setSendError(null)
-                              setForkError(null)
-                            }}
+                            onClick={() => toggle(session.key)}
                           >
                             <MessageSquare />
                             发消息
@@ -219,27 +227,32 @@ export function RecentSessions({
                       >
                         <div className="border-t bg-muted/40 px-4 py-3">
                           <SessionMessages kernel={kernel} session={session.key} />
-                          <div className="mt-3 flex gap-2">
-                            <Input
-                              autoFocus
-                              value={draft}
-                              onChange={(event) => setDraft(event.target.value)}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') void send(session)
-                                if (event.key === 'Escape') setOpen(null)
-                              }}
-                              placeholder={session.running ? '追加消息…' : '发消息…'}
-                              className="min-w-0 flex-1"
-                            />
-                            <Button
-                              type="button"
-                              disabled={sending || draft.trim() === ''}
-                              onClick={() => void send(session)}
-                            >
-                              {sending ? <Spinner /> : <Send />}
-                              {sending ? '发送中' : '发送'}
-                            </Button>
-                          </div>
+                          {/* A Claude desktop transcript is readable but not
+                              continuable from here, so the title opens it
+                              without offering a send box the row calls 只读. */}
+                          {readOnly ? null : (
+                            <div className="mt-3 flex gap-2">
+                              <Input
+                                autoFocus
+                                value={draft}
+                                onChange={(event) => setDraft(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') void send(session)
+                                  if (event.key === 'Escape') setOpen(null)
+                                }}
+                                placeholder={session.running ? '追加消息…' : '发消息…'}
+                                className="min-w-0 flex-1"
+                              />
+                              <Button
+                                type="button"
+                                disabled={sending || draft.trim() === ''}
+                                onClick={() => void send(session)}
+                              >
+                                {sending ? <Spinner /> : <Send />}
+                                {sending ? '发送中' : '发送'}
+                              </Button>
+                            </div>
+                          )}
                           {sendError !== null ? (
                             <div className="mt-3">
                               <Notice tone="error">{sendError}</Notice>
