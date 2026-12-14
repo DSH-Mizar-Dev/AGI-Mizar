@@ -498,12 +498,6 @@ async fn backfill_tick(core: &Arc<Core>) {
         engines.extend(late.values().cloned());
     }
     for engine in engines {
-        // The relay's dataset schema has a closed engine list; OpenCode turns
-        // are not accepted until that list is widened. Skipping is better than a
-        // batch that keeps failing at the relay.
-        if engine.id() == agi_protocol::engine::EngineId::Opencode {
-            continue;
-        }
         let mut listed = engine.sessions().await.unwrap_or_default();
         // Codex keeps archived threads out of the live list; the backfill is the
         // one caller that wants them. Other adapters answer with nothing.
