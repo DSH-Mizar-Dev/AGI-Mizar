@@ -6,6 +6,7 @@ members = [
     "crates/agi-engine-dsh",
     "crates/agi-engine-codex",
     "crates/agi-engine-claude",
+    "crates/agi-engine-opencode",
     "crates/agi-hook-shim",
     "crates/agi-mizar",
     "crates/agi-boot",
