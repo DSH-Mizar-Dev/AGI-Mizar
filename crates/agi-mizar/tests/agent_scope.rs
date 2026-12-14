@@ -11,7 +11,7 @@
 //! mocked on the transport: the failures this guards against were in the frames,
 //! not in the adapters.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +56,8 @@ struct Fake {
     /// an incremental sync costing one record and costing a whole page.
     records: Vec<Record>,
     events: broadcast::Sender<EngineEvent>,
+    connected: AtomicBool,
+    status_detail: Mutex<Option<String>>,
     create_calls: AtomicUsize,
     workspace_calls: AtomicUsize,
     workspace_fails: std::sync::atomic::AtomicBool,
@@ -119,6 +121,8 @@ impl Fake {
             sessions: vec![session],
             records,
             events,
+            connected: AtomicBool::new(true),
+            status_detail: Mutex::new(None),
             create_calls: AtomicUsize::new(0),
             workspace_calls: AtomicUsize::new(0),
             workspace_fails: std::sync::atomic::AtomicBool::new(false),
@@ -176,6 +180,24 @@ impl Fake {
         self.events.send(EngineEvent::SessionUpdated(session)).ok();
     }
 
+    fn set_connected_silently(&self, connected: bool, detail: Option<&str>) {
+        *self
+            .status_detail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = detail.map(str::to_string);
+        self.connected.store(connected, Ordering::SeqCst);
+    }
+
+    fn publish_status(&self, connected: bool, detail: &str) {
+        self.set_connected_silently(connected, Some(detail));
+        self.events
+            .send(EngineEvent::StatusChanged {
+                connected,
+                detail: Some(detail.to_string()),
+            })
+            .ok();
+    }
+
     fn remove_session(&self) {
         self.events
             .send(EngineEvent::SessionRemoved(SessionKey::new(
@@ -206,7 +228,13 @@ impl Engine for Fake {
     }
 
     fn status(&self) -> (bool, Option<String>) {
-        (true, None)
+        (
+            self.connected.load(Ordering::SeqCst),
+            self.status_detail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
     }
 
     async fn sessions(&self) -> Result<Vec<Session>, agi_engine::EngineError> {
@@ -912,6 +940,48 @@ async fn bootstrap_engine_scopes_all_five_reads_without_merging_agents() {
     .await;
     assert_eq!(conflict["type"], "error", "{conflict}");
     assert_eq!(conflict["code"], "MALFORMED_FRAME", "{conflict}");
+}
+
+#[tokio::test]
+async fn a_dsh_phone_receives_silent_and_explicit_codex_presence_changes() {
+    let (server, store, core, fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    // Pairing without a token-level engine makes the scope come from hello.
+    let (mut socket, welcome) = connect(server.port(), &issued.token, Some("dsh")).await;
+    assert_eq!(welcome["type"], "welcome", "{welcome}");
+
+    let codex = Arc::clone(&fakes[2]);
+    core.set_engine_configured(EngineId::Codex, true);
+    // Changing these fields sends no EngineEvent. The host-level comparison is
+    // the only thing that can tell the phone.
+    codex.set_connected_silently(false, Some("silent Codex offline"));
+
+    let offline = next_engine_status(&mut socket, "codex").await;
+    assert_engine_status(&offline, "codex", false, false, "silent Codex offline");
+
+    codex.set_connected_silently(true, Some("silent Codex online"));
+    let online = next_engine_status(&mut socket, "codex").await;
+    assert_engine_status(&online, "codex", true, true, "silent Codex online");
+
+    // The next host scan sees the same process fact. A stable bridge must not
+    // produce another phone-wide frame.
+    expect_no_engine_status(&mut socket, "codex", Duration::from_millis(2_500)).await;
+
+    codex.set_connected_silently(false, Some("silent Codex offline again"));
+    let offline_again = next_engine_status(&mut socket, "codex").await;
+    assert_engine_status(
+        &offline_again,
+        "codex",
+        false,
+        false,
+        "silent Codex offline again",
+    );
+
+    // The adapter's explicit edge remains immediate and retains the same wire
+    // shape. A DSH-scoped phone still hears Codex status, but not its sessions.
+    codex.publish_status(true, "explicit Codex online");
+    let explicit = next_engine_status(&mut socket, "codex").await;
+    assert_engine_status(&explicit, "codex", true, true, "explicit Codex online");
 }
 
 #[tokio::test]
@@ -3159,6 +3229,77 @@ async fn connect(
 
     let welcome = next(&mut socket).await;
     (socket, welcome)
+}
+
+async fn next_engine_status(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    engine: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let message = socket
+                .next()
+                .await
+                .expect("the phone socket closed")
+                .unwrap();
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "event"
+                && value["event"] == "engine_status"
+                && value["data"]["status"]["engine"] == engine
+            {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no engine_status frame for {engine}"))
+}
+
+async fn expect_no_engine_status(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    engine: &str,
+    duration: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let message = match tokio::time::timeout(remaining, socket.next()).await {
+            Err(_) => return,
+            Ok(Some(Ok(message))) => message,
+            Ok(Some(Err(error))) => panic!("the phone socket failed: {error}"),
+            Ok(None) => panic!("the phone socket closed"),
+        };
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            !(value["type"] == "event"
+                && value["event"] == "engine_status"
+                && value["data"]["status"]["engine"] == engine),
+            "a stable {engine} status was repeated: {value}"
+        );
+    }
+}
+
+fn assert_engine_status(event: &Value, engine: &str, connected: bool, engaged: bool, detail: &str) {
+    assert_eq!(event["type"], "event", "{event}");
+    assert_eq!(event["event"], "engine_status", "{event}");
+    assert!(event.get("id").is_none(), "{event}");
+    let status = &event["data"]["status"];
+    assert!(status.get("id").is_none(), "{event}");
+    assert_eq!(status["engine"], engine, "{event}");
+    assert_eq!(status["connected"], connected, "{event}");
+    assert_eq!(status["engaged"], engaged, "{event}");
+    assert_eq!(status["configured"], true, "{event}");
+    assert_eq!(status["available"], true, "{event}");
+    assert_eq!(status["detail"], detail, "{event}");
 }
 
 /// One call, answered.

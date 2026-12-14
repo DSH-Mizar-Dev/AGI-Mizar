@@ -84,6 +84,33 @@ const MAX_RECORDS: usize = 2_000;
 /// notices, large enough that a window polled every five seconds never does.
 const DSH_PLUGIN_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// How often the host compares bridge health that has no engine event.
+///
+/// Two seconds is one poll of the process-presence cache, not one process scan:
+/// opening or closing Codex/Claude changes a fact no adapter may announce, and
+/// the phone should see it before its next manual refresh.
+const ENGINE_STATUS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The last bridge-health snapshot the host pushed or seeded.
+///
+/// `initialized` is separate from an empty map so a late-mounted engine is a
+/// real change after the first scan, while the first scan itself is quiet.
+#[derive(Default)]
+struct EngineStatusWatch {
+    initialized: bool,
+    statuses: HashMap<EngineId, EngineStatus>,
+}
+
+fn same_engine_presence(left: &EngineStatus, right: &EngineStatus) -> bool {
+    left.engine == right.engine
+        && left.connected == right.connected
+        && left.available == right.available
+        && left.configured == right.configured
+        && left.engaged == right.engaged
+        && left.capabilities == right.capabilities
+        && left.detail == right.detail
+}
+
 /// Epoch milliseconds, for the plugin view's "last checked".
 fn epoch_ms() -> i64 {
     std::time::SystemTime::now()
@@ -593,6 +620,10 @@ pub struct Core {
     /// Turns that finished while their bridge was healthy, waiting for the
     /// phone server to take the notification decision.
     bridged_finishes: Mutex<HashSet<SessionKey>>,
+    /// Host-level bridge-health baseline for silent process/config changes.
+    engine_status_watch: Mutex<EngineStatusWatch>,
+    /// Whether the one host-level status watcher has started.
+    engine_status_watch_started: std::sync::atomic::AtomicBool,
     /// The state channel: encoded frames, one per state change or heartbeat.
     frames: broadcast::Sender<(SessionKey, Vec<u8>)>,
     /// Engines this installation knows about but could not host, and why.
@@ -727,6 +758,8 @@ impl Core {
             states: Arc::new(Mutex::new(HashMap::new())),
             bridged_turns: Mutex::new(HashSet::new()),
             bridged_finishes: Mutex::new(HashSet::new()),
+            engine_status_watch: Mutex::new(EngineStatusWatch::default()),
+            engine_status_watch_started: std::sync::atomic::AtomicBool::new(false),
             frames: frame_tx.clone(),
             unavailable: RwLock::new(HashMap::new()),
             late: RwLock::new(HashMap::new()),
@@ -1806,11 +1839,65 @@ impl Core {
     /// removed while the computer is idle has no engine event to announce it,
     /// and the lamp must not stay lit forever.
     pub fn publish_engine_statuses(&self) {
-        for id in EngineId::all() {
-            if let Some(status) = self.status_of(id) {
-                self.publish(ApiEvent::EngineStatus { status });
-            }
+        let mut watch = self
+            .engine_status_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let statuses = self.current_engine_statuses();
+        watch.initialized = true;
+        watch.statuses = statuses
+            .iter()
+            .cloned()
+            .map(|status| (status.engine, status))
+            .collect();
+        for status in statuses {
+            self.publish(ApiEvent::EngineStatus { status });
         }
+    }
+
+    /// Publish only bridge-health facts that changed since the previous scan.
+    ///
+    /// Session counts are deliberately not compared: `SessionUpdated` owns that
+    /// surface, and including the count would turn every new conversation into
+    /// another phone-wide status frame. The first scan is a quiet baseline.
+    fn publish_changed_engine_statuses(&self) {
+        let mut watch = self
+            .engine_status_watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let statuses = self.current_engine_statuses();
+        let mut changed = Vec::new();
+        if watch.initialized {
+            let present: HashSet<EngineId> = statuses.iter().map(|status| status.engine).collect();
+            watch.statuses.retain(|engine, _| present.contains(engine));
+            for status in &statuses {
+                let differs = watch
+                    .statuses
+                    .get(&status.engine)
+                    .is_none_or(|previous| !same_engine_presence(previous, status));
+                if differs {
+                    watch.statuses.insert(status.engine, status.clone());
+                    changed.push(status.clone());
+                }
+            }
+        } else {
+            watch.statuses = statuses
+                .iter()
+                .cloned()
+                .map(|status| (status.engine, status))
+                .collect();
+            watch.initialized = true;
+        }
+        for status in changed {
+            self.publish(ApiEvent::EngineStatus { status });
+        }
+    }
+
+    fn current_engine_statuses(&self) -> Vec<EngineStatus> {
+        EngineId::all()
+            .into_iter()
+            .filter_map(|id| self.status_of(id))
+            .collect()
     }
 
     /// Re-read one engine's session list into the store.
@@ -2107,6 +2194,59 @@ impl Core {
         // asleep most of the time: consent is off by default, and a machine
         // that never opted in should pay one timer, not a thread.
         dataset::spawn(Arc::downgrade(self));
+
+        // Some bridge facts change outside every adapter's event stream: the
+        // operator opens or closes Codex/Claude, or enables an agent after its
+        // plugin was already attached. Seed once, then compare on the host.
+        self.start_engine_status_watch().await;
+    }
+
+    /// Start the one host-level watcher for bridge changes with no event.
+    async fn start_engine_status_watch(self: &Arc<Self>) {
+        if self
+            .engine_status_watch_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+
+        // The first read establishes the baseline and publishes nothing. It
+        // runs off the async worker because process presence scans the OS table.
+        let core = Arc::clone(self);
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || core.publish_changed_engine_statuses()).await
+        {
+            tracing::warn!("engine status baseline stopped: {error}");
+            return;
+        }
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(ENGINE_STATUS_CHECK_INTERVAL);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // `interval` ticks once immediately. The baseline above was that
+            // read; consume this one so the next scan is one full interval out.
+            every.tick().await;
+            loop {
+                every.tick().await;
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                let scan = Arc::clone(&core);
+                drop(core);
+                // `status_of` consults cached process presence, but the scan
+                // still belongs on the blocking pool rather than a runtime
+                // worker. The weak owner above prevents a lost window from
+                // keeping the kernel alive forever.
+                if let Err(error) =
+                    tokio::task::spawn_blocking(move || scan.publish_changed_engine_statuses())
+                        .await
+                {
+                    tracing::warn!("engine status watcher stopped: {error}");
+                    return;
+                }
+            }
+        });
     }
 
     fn store_read(&self) -> std::sync::RwLockReadGuard<'_, Store> {
@@ -2769,10 +2909,16 @@ impl Core {
             EngineEvent::StatusChanged { .. } => {
                 // The status is read from the engine itself rather than carried
                 // in the event, so a reconnect cannot publish a stale detail.
+                let mut watch = self
+                    .engine_status_watch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(status) = self.status_of(engine) {
+                    watch.statuses.insert(engine, status.clone());
                     if !status.engaged {
-                        // A turn that was running when its bridge died is not a
-                        // turn the phone should get a completion for.
+                        // Only an explicit bridge edge retires in-flight turn
+                        // starts. A periodic observation is read-only and must
+                        // not change completion-notification semantics.
                         self.bridged_turns
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4795,6 +4941,43 @@ mod tests {
         core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(finish));
         assert!(core.take_bridged_finish(&key));
         assert!(!core.take_bridged_finish(&key), "the fact is consumed once");
+    }
+
+    #[test]
+    fn a_silent_status_observation_does_not_retire_completion_eligibility() {
+        let fake = Fake::new(EngineId::Claude, Vec::new(), None);
+        let core = Core::new(vec![fake.clone() as Arc<dyn Engine>]);
+        let key = SessionKey::new(EngineId::Claude, "s-silent-bridge");
+        core.set_engine_configured(EngineId::Claude, true);
+        core.publish_changed_engine_statuses();
+
+        let mut running = Session::bare(key.clone(), 0);
+        running.running = true;
+        core.on_engine_event(
+            EngineId::Claude,
+            EngineEvent::SessionUpdated(running.clone()),
+        );
+        fake.set_bridged(false);
+        core.publish_changed_engine_statuses();
+        assert!(
+            core.take_bridged_finish(&key),
+            "a process-presence poll is read-only for notification semantics"
+        );
+
+        fake.set_bridged(true);
+        core.on_engine_event(EngineId::Claude, EngineEvent::SessionUpdated(running));
+        fake.set_bridged(false);
+        core.on_engine_event(
+            EngineId::Claude,
+            EngineEvent::StatusChanged {
+                connected: false,
+                detail: Some("explicit disconnect".to_string()),
+            },
+        );
+        assert!(
+            !core.take_bridged_finish(&key),
+            "an explicit disconnect still retires an in-flight completion"
+        );
     }
 
     #[tokio::test]
