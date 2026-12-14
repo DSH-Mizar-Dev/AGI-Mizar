@@ -590,6 +590,10 @@ pub enum Command {
     RelayStatus,
     /// Which relay this install talks to, and whether a PIN is stored.
     ServerPrefs,
+    /// Whether the experimental relay override (Developer Mode) is on.
+    DeveloperMode,
+    /// Turn the experimental relay override on or off.
+    SetDeveloperMode { enabled: bool },
     /// Replace the relay choice. UI token only; never the tool token.
     SetServerPrefs {
         /// `official` or `selfHosted`.

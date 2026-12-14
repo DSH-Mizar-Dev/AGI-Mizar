@@ -19,6 +19,9 @@ pub const DEVELOPER_RELAY_FILE: &str = "developer-relay";
 /// The environment variable that overrides the marker file.
 pub const DEVELOPER_RELAY_ENV: &str = "MIZAR_DEV_RELAY";
 
+/// The experimental relay the visible Developer Mode switch turns on.
+pub const DEVELOPER_RELAY_URL: &str = "https://dshmizar-1.shirazu-nagisa.com/lab";
+
 /// The relay base the implicit developer mode points at, if it is on.
 ///
 /// Apart from reading the marker file this is pure — the caller supplies both
@@ -30,6 +33,26 @@ pub fn developer_relay(data_dir: &Path, env_value: Option<&str>) -> Option<Strin
         _ => std::fs::read_to_string(data_dir.join(DEVELOPER_RELAY_FILE)).ok()?,
     };
     clean_relay_url(&value)
+}
+
+/// Write or remove the marker file.
+///
+/// The visible switch and the implicit file share this one marker, so a person
+/// who flips the switch in Settings and a person who drops the file by hand see
+/// the same state. The environment override is deliberately outside this write:
+/// it is a test escape hatch, not something the UI can erase.
+pub fn write_marker(data_dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let path = data_dir.join(DEVELOPER_RELAY_FILE);
+    if enabled {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(path, format!("{DEVELOPER_RELAY_URL}\n"))
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Trim a candidate relay base and reject anything that is not an HTTP(S) URL.
@@ -56,6 +79,19 @@ mod tests {
 
     fn marker(dir: &Path, contents: &str) {
         std::fs::write(dir.join(DEVELOPER_RELAY_FILE), contents).expect("marker");
+    }
+
+    #[test]
+    fn the_visible_switch_writes_and_removes_the_same_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_marker(dir.path(), true).expect("write");
+        assert_eq!(
+            developer_relay(dir.path(), None),
+            Some(DEVELOPER_RELAY_URL.to_string())
+        );
+        write_marker(dir.path(), false).expect("remove");
+        assert_eq!(developer_relay(dir.path(), None), None);
+        write_marker(dir.path(), false).expect("removing twice is fine");
     }
 
     #[test]

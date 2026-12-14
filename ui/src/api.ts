@@ -568,6 +568,8 @@ export type Command =
   | { op: 'relay_status' }
   | { op: 'server_prefs' }
   | { op: 'set_server_prefs'; mode: ServerMode; origin: string; pin?: string }
+  | { op: 'developer_mode' }
+  | { op: 'set_developer_mode'; enabled: boolean }
   | { op: 'server_probe'; origin: string; pin?: string }
   | { op: 'selfhost_desktops' }
   | { op: 'peer_pair'; room: string; code: string }

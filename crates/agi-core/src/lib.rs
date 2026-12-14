@@ -1187,6 +1187,36 @@ impl Core {
         done
     }
 
+    /// Whether the visible/implicit Developer Mode is on.
+    ///
+    /// The marker file and `MIZAR_DEV_RELAY` are the same source of truth the
+    /// boot relay resolver uses, so the switch and a hand-written marker cannot
+    /// disagree.
+    pub fn developer_mode(&self) -> bool {
+        developer::developer_relay(
+            &agi_platform::data_dir(),
+            std::env::var(developer::DEVELOPER_RELAY_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .is_some()
+    }
+
+    /// Turn Developer Mode on or off and notify the tunnel watcher.
+    ///
+    /// Returns the state after the write. An environment override still wins,
+    /// so turning the switch off under `MIZAR_DEV_RELAY` reports `true`; the
+    /// window can then explain that the environment pinned it.
+    pub fn set_developer_mode(&self, enabled: bool) -> Result<bool, String> {
+        developer::write_marker(&agi_platform::data_dir(), enabled)
+            .map_err(|error| format!("could not write the developer relay marker: {error}"))?;
+        let actual = self.developer_mode();
+        // The marker is above the stored server in the relay ladder. Boot listens
+        // to this same channel, re-reads the marker, and moves the tunnel.
+        let _ = self.server_prefs_changed.send(());
+        Ok(actual)
+    }
+
     /// Which relay this install talks to.
     pub fn server_prefs(&self) -> ServerPrefs {
         self.preferences
@@ -3415,6 +3445,13 @@ impl Core {
                 }))
             }
             Command::ServerPrefs => CommandResponse::ok(self.server_view()),
+            Command::DeveloperMode => {
+                CommandResponse::ok(json!({ "enabled": self.developer_mode() }))
+            }
+            Command::SetDeveloperMode { enabled } => match self.set_developer_mode(enabled) {
+                Ok(enabled) => CommandResponse::ok(json!({ "enabled": enabled })),
+                Err(message) => CommandResponse::error("DEVELOPER_MODE_UNWRITABLE", message),
+            },
             Command::SetServerPrefs { mode, origin, pin } => {
                 let mut next = self.server_prefs();
                 next.mode = mode;

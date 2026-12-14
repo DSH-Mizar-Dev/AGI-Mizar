@@ -558,11 +558,17 @@ pub async fn boot(config: BootConfig) -> anyhow::Result<Booted> {
         let mut changes = core.subscribe_server_prefs();
         let core_for_changes = Arc::clone(&core);
         let tunnels = Arc::clone(&tunnels);
-        let developer_for_changes = developer.clone();
         tokio::spawn(async move {
             while changes.recv().await.is_ok() {
+                // Developer Mode is a switch now, not only a launch-time file:
+                // re-read the marker every time the server preferences change
+                // (the switch sends this same notification).
+                let developer = developer_relay(
+                    &agi_platform::data_dir(),
+                    std::env::var(DEVELOPER_RELAY_ENV).ok().as_deref(),
+                );
                 let next = effective_relay_url(
-                    developer_for_changes.as_deref(),
+                    developer.as_deref(),
                     &core_for_changes.server_prefs(),
                     explicit_relay.as_deref(),
                     requested_relay.as_deref(),

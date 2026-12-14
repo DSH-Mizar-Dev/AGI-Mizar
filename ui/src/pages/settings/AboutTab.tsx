@@ -1,11 +1,22 @@
 import { useEffect, useState } from 'react'
 import { ExternalLink } from 'lucide-react'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Spinner } from '@/components/ui/spinner'
+import { Switch } from '@/components/ui/switch'
 import { ListGroup, ListRow, ListValue } from '@/components/mizar/list'
 import { Notice } from '@/components/mizar/notice'
 import { RingMark } from '@/icons'
 import { kernel } from '@/lib/kernel'
+import { announce } from '@/lib/window-bus'
 import {
   shellAvailable,
   shellFailure,
@@ -34,6 +45,9 @@ export function AboutTab({ version }: { version: string }) {
   const [checking, setChecking] = useState(false)
   const [installing, setInstalling] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [developer, setDeveloper] = useState(false)
+  const [developerBusy, setDeveloperBusy] = useState(false)
+  const [confirmDeveloper, setConfirmDeveloper] = useState(false)
 
   useEffect(() => {
     if (!available) return
@@ -50,6 +64,21 @@ export function AboutTab({ version }: { version: string }) {
       cancelled = true
     }
   }, [available])
+
+  useEffect(() => {
+    let cancelled = false
+    kernel
+      .send<{ enabled: boolean }>({ op: 'developer_mode' })
+      .then((value) => {
+        if (!cancelled) setDeveloper(value.enabled)
+      })
+      .catch(() => {
+        // The kernel may be starting; the switch starts off and can be retried.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   async function check() {
     setChecking(true)
@@ -81,6 +110,30 @@ export function AboutTab({ version }: { version: string }) {
     }
   }
 
+  async function applyDeveloper(enabled: boolean) {
+    setDeveloperBusy(true)
+    try {
+      const value = await kernel.send<{ enabled: boolean }>({
+        op: 'set_developer_mode',
+        enabled,
+      })
+      setDeveloper(value.enabled)
+      if (value.enabled !== enabled) {
+        toast.warning('开发者模式由环境变量锁定，未能关闭')
+      } else if (value.enabled) {
+        toast.success('已切换到实验中继；已配对设备可能需要重新配对')
+      } else {
+        toast.success('已切回当前服务器设置')
+      }
+      announce({ type: 'server' })
+    } catch (failure) {
+      console.error('developer mode failed', shellFailure(failure))
+      toast.error('切换开发者模式失败，请稍后再试')
+    } finally {
+      setDeveloperBusy(false)
+    }
+  }
+
   const canInstall = status !== null && status.available && status.installable
   // A newer build exists but this channel publishes no signed installer, so the
   // page sends people to the release page instead of offering 下载并安装.
@@ -103,6 +156,26 @@ export function AboutTab({ version }: { version: string }) {
           版本 {version === '' ? '—' : version}
         </p>
       </div>
+      <ListGroup footer="开发者模式会把本机隧道切到实验中继（dshmizar-1.shirazu-nagisa.com/lab）。非应用调试开发者请不要打开。">
+        <ListRow
+          title="开发者模式"
+          description={developer ? '已开启 · 连接实验中继' : '关闭 · 使用当前服务器设置'}
+          trailing={
+            <Switch
+              checked={developer}
+              disabled={developerBusy}
+              aria-label="开发者模式"
+              onCheckedChange={(checked) => {
+                if (checked) {
+                  setConfirmDeveloper(true)
+                } else {
+                  void applyDeveloper(false)
+                }
+              }}
+            />
+          }
+        />
+      </ListGroup>
       <ListGroup footer={available ? undefined : '检查更新由桌面窗口负责（仅桌面窗口可用）。'}>
         <ListRow
           title="构建"
@@ -155,6 +228,30 @@ export function AboutTab({ version }: { version: string }) {
           <UpdateSummary checking={checking} status={status} error={error} />
         </ListRow>
       </ListGroup>
+      <Dialog open={confirmDeveloper} onOpenChange={setConfirmDeveloper}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>非应用调试开发者请不要打开</DialogTitle>
+            <DialogDescription>
+              打开后将连接至开发服务器（实验中继）。已配对设备可能需要重新配对。
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setConfirmDeveloper(false)}>
+              不打开
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setConfirmDeveloper(false)
+                void applyDeveloper(true)
+              }}
+            >
+              打开
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
