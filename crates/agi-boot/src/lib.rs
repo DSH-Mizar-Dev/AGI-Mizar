@@ -28,6 +28,7 @@ use agi_engine::Engine;
 use agi_engine_claude::ClaudeEngine;
 use agi_engine_codex::{AppServerConfig, CodexEngine};
 use agi_engine_dsh::DshEngine;
+use agi_engine_opencode::{OpenCodeConfig, OpenCodeEngine};
 use agi_mizar::pairing::PairingCode;
 use agi_mizar::{DeviceStore, MizarServer, RelayClient};
 use agi_protocol::engine::EngineId;
@@ -994,7 +995,64 @@ fn discover_local(already: &[EngineId]) -> (Vec<Arc<dyn Engine>>, HashMap<Engine
         );
     }
 
+    // OpenCode is an external local HTTP service. The adapter starts even when
+    // the service is down; its supervisor shows the connection state and the
+    // user can start OpenCode from the agent page.
+    if !already.contains(&EngineId::Opencode) {
+        if opencode_installed() {
+            hosted.push(OpenCodeEngine::new(OpenCodeConfig::default()));
+            tracing::info!("opencode adapter attached");
+        } else {
+            missing.insert(
+                EngineId::Opencode,
+                "OpenCode was not found; install the desktop app or the CLI".to_string(),
+            );
+            tracing::info!("opencode not found — install the app or CLI");
+        }
+    }
+
     (hosted, missing)
+}
+
+/// Whether OpenCode is installed in a form this build can reach.
+fn opencode_installed() -> bool {
+    if std::env::var_os("OPENCODE_SERVICE_FILE").is_some() {
+        return true;
+    }
+    if agi_platform::home()
+        .join(".local/state/opencode/service.json")
+        .exists()
+    {
+        return true;
+    }
+    if which("opencode").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if std::path::Path::new("/Applications/OpenCode.app").exists() {
+            return true;
+        }
+        // The desktop app keeps a versioned CLI beside its data directory. It is
+        // not on PATH, so a Finder-launched AGI Mizar would otherwise miss it.
+        let cli = agi_platform::home().join("Library/Application Support/ai.opencode.desktop/cli");
+        if let Ok(entries) = std::fs::read_dir(cli) {
+            for entry in entries.flatten() {
+                if entry.path().join("opencode-cli").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            if PathBuf::from(local).join("opencode").exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the DSH host exists: the app, its CLI, or its home directory.

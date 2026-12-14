@@ -910,7 +910,7 @@ function AgentStep({ kernel, engines, selected, onToggle, onRefreshState }: Agen
         </Button>
       </div>
 
-      <div className="mt-4 grid grid-cols-3 gap-2">
+      <div className="mt-4 grid grid-cols-2 gap-2">
         {AGENTS.map(({ engine, name }) => {
           const status = engines.find((candidate) => candidate.engine === engine)
           const available = status?.available ?? false

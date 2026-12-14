@@ -1622,13 +1622,29 @@ impl MizarServer {
     ) -> Vec<agi_protocol::engine::EngineId> {
         match scope {
             Some(engine) => vec![engine],
-            None => agi_protocol::engine::EngineId::all().to_vec(),
+            // OpenCode is an opt-in engine: a phone that has not chosen it
+            // (including an old build that does not know the name) must not see
+            // its sessions in a merged legacy list. `host.info.engines` still
+            // lists it so a picker can offer it; choosing it scopes the
+            // connection and this function then returns it.
+            None => agi_protocol::engine::EngineId::all()
+                .into_iter()
+                .filter(|engine| *engine != agi_protocol::engine::EngineId::Opencode)
+                .collect(),
         }
     }
 
     /// Whether a session is one this connection may read.
+    ///
+    /// An unscoped token is the legacy "owner's phone" connection. It keeps the
+    /// three engines it could name before OpenCode existed; an OpenCode session
+    /// is visible only after the phone chooses OpenCode and the connection is
+    /// scoped to it. `host.info.engines` still lists OpenCode for the picker.
     fn in_scope(scope: Option<agi_protocol::engine::EngineId>, session: &SessionKey) -> bool {
-        scope.is_none_or(|engine| session.engine == engine)
+        match scope {
+            Some(engine) => session.engine == engine,
+            None => session.engine != agi_protocol::engine::EngineId::Opencode,
+        }
     }
 
     /// Optional scope for one first-screen read.
@@ -7649,6 +7665,7 @@ fn skill_home(engine: EngineId) -> std::path::PathBuf {
         EngineId::Dsh => agi_platform::dsh_home(),
         EngineId::Claude => agi_platform::claude_home(),
         EngineId::Codex => agi_platform::codex_home(),
+        EngineId::Opencode => agi_platform::opencode_home(),
     }
 }
 

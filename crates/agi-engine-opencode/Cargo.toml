@@ -8,8 +8,11 @@ repository.workspace = true
 description = "Probe for the OpenCode adapter: service discovery, seq/turn projection, permission mapping."
 
 [dependencies]
+agi-engine = { workspace = true }
 agi-protocol = { workspace = true }
 anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

@@ -54,7 +54,7 @@ function lamp(
 export function AgentStatusCards({ engines, sessions, onOpenAgent }: AgentStatusCardsProps) {
   return (
     <Section title="Agent">
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 gap-3 min-[1000px]:grid-cols-4">
         {AGENTS.map((agent, index) => {
           const status = engines.find((entry) => entry.engine === agent.engine)
           const mine = localSessions(sessions, agent.engine)

@@ -819,7 +819,7 @@ mod tests {
             .iter()
             .map(|engine| engine.count)
             .collect();
-        assert_eq!(counts, [1, 2, 1]);
+        assert_eq!(counts, [1, 2, 1, 1]);
     }
 
     #[test]
@@ -1057,7 +1057,7 @@ mod tests {
         assert!(response.complete);
         assert!(!response.truncated);
         assert_eq!(response.skills.len(), 1);
-        assert_eq!(response.engines.len(), 3);
+        assert_eq!(response.engines.len(), 4);
         assert!(
             response.scanned_at > 1_577_836_800_000,
             "scannedAt is Unix milliseconds"

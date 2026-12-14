@@ -114,6 +114,25 @@ pub fn codex_home() -> PathBuf {
     home().join(".codex")
 }
 
+/// Where OpenCode keeps its user configuration and skills.
+///
+/// OpenCode follows the XDG config directory; the global `opencode.json` and
+/// `skills/` we care about live there. On Windows the desktop app still writes
+/// the same user config, so `~/.config/opencode` is the fallback.
+pub fn opencode_home() -> PathBuf {
+    if let Some(directory) = std::env::var_os("OPENCODE_CONFIG_DIR") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    if let Some(directory) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory).join("opencode");
+        }
+    }
+    home().join(".config/opencode")
+}
+
 /// The machine's name, as a person would recognise it.
 pub fn host_name() -> String {
     #[cfg(windows)]

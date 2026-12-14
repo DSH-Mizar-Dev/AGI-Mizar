@@ -1,4 +1,4 @@
-//! The three engines this application can host.
+//! The engines this application can host.
 //!
 //! An engine is a *product*, not a process: DSH may be one process, Claude Code
 //! spawns a child per turn, Codex runs a long-lived app-server. What they share
@@ -17,6 +17,8 @@ pub enum EngineId {
     Claude,
     /// Codex, reached through `codex app-server`.
     Codex,
+    /// OpenCode, reached through its local HTTP server.
+    Opencode,
 }
 
 impl EngineId {
@@ -26,6 +28,7 @@ impl EngineId {
             Self::Dsh => "dsh",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -35,6 +38,7 @@ impl EngineId {
             "dsh" => Some(Self::Dsh),
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -45,12 +49,13 @@ impl EngineId {
             Self::Dsh => "DSH",
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Opencode => "OpenCode",
         }
     }
 
     /// Every engine, in the order the UI shows them.
-    pub fn all() -> [Self; 3] {
-        [Self::Dsh, Self::Claude, Self::Codex]
+    pub fn all() -> [Self; 4] {
+        [Self::Dsh, Self::Claude, Self::Codex, Self::Opencode]
     }
 }
 
@@ -172,5 +177,6 @@ mod tests {
     fn labels_are_product_names() {
         assert_eq!(EngineId::Claude.label(), "Claude Code");
         assert_eq!(EngineId::Dsh.label(), "DSH");
+        assert_eq!(EngineId::Opencode.label(), "OpenCode");
     }
 }

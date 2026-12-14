@@ -152,15 +152,17 @@ impl Service {
         &self,
         session_id: &str,
         title: &str,
-        directory: &str,
+        directory: Option<&str>,
         permissions: Value,
     ) -> Result<Value, ServiceError> {
-        let body = json!({
+        let mut body = json!({
             "id": session_id,
             "title": title,
-            "location": { "directory": directory },
             "permissions": permissions,
         });
+        if let Some(directory) = directory {
+            body["location"] = json!({ "directory": directory });
+        }
         let value = self.post_json("/api/session", &body).await?;
         Ok(unwrap_data(value))
     }
@@ -173,11 +175,27 @@ impl Service {
         text: &str,
         delivery: &str,
     ) -> Result<Value, ServiceError> {
-        let body = json!({
+        self.prompt_with_files(session_id, message_id, text, &[], delivery)
+            .await
+    }
+
+    /// A prompt carrying file attachments.
+    pub async fn prompt_with_files(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+        files: &[Value],
+        delivery: &str,
+    ) -> Result<Value, ServiceError> {
+        let mut body = json!({
             "id": message_id,
             "text": text,
             "delivery": delivery,
         });
+        if !files.is_empty() {
+            body["files"] = json!(files);
+        }
         let value = self
             .post_json(&format!("/api/session/{session_id}/prompt"), &body)
             .await?;
@@ -214,6 +232,192 @@ impl Service {
             }
         }
         Ok(all)
+    }
+
+    /// Every session, optionally the archived side.
+    pub async fn list_sessions(&self, archived: bool) -> Result<Vec<Value>, ServiceError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_MESSAGE_PAGES {
+            let mut path = match &cursor {
+                None => format!(
+                    "/api/session?limit=200&archived={}",
+                    if archived { "true" } else { "false" }
+                ),
+                Some(_) => "/api/session?limit=200".to_string(),
+            };
+            if let Some(cursor) = &cursor {
+                path.push_str("&cursor=");
+                path.push_str(&encode_query(cursor));
+            }
+            let page = self.get_json(&path).await?;
+            if let Some(data) = page.get("data").and_then(Value::as_array) {
+                all.extend(data.iter().cloned());
+            }
+            let next = page
+                .pointer("/cursor/next")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match next {
+                Some(next) if seen_cursors.insert(next.clone()) => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    /// Every project OpenCode knows about.
+    pub async fn list_projects(&self) -> Result<Vec<Value>, ServiceError> {
+        let value = self.get_json("/api/project").await?;
+        Ok(array_or_data(value))
+    }
+
+    /// Every model the server offers.
+    pub async fn list_models(&self) -> Result<Vec<Value>, ServiceError> {
+        let value = self.get_json("/api/model").await?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Every agent the server offers.
+    pub async fn list_agents(&self) -> Result<Vec<Value>, ServiceError> {
+        let value = self.get_json("/api/agent").await?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// The context-window reading for one session.
+    pub async fn context_usage(&self, session_id: &str) -> Result<Value, ServiceError> {
+        let value = self
+            .get_json(&format!(
+                "/api/experimental/session/{session_id}/context/usage"
+            ))
+            .await?;
+        Ok(unwrap_data(value))
+    }
+
+    /// Patch mutable session properties (title, permissions, archived).
+    pub async fn update_session(
+        &self,
+        session_id: &str,
+        patch: &Value,
+    ) -> Result<Value, ServiceError> {
+        let value = self
+            .patch_json(&format!("/api/session/{session_id}"), patch)
+            .await?;
+        Ok(unwrap_data(value))
+    }
+
+    /// Switch the session model.
+    pub async fn switch_model(&self, session_id: &str, model: &Value) -> Result<(), ServiceError> {
+        self.post_json(
+            &format!("/api/session/{session_id}/model"),
+            &json!({ "model": model }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Switch the session agent.
+    pub async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<(), ServiceError> {
+        self.post_json(
+            &format!("/api/session/{session_id}/agent"),
+            &json!({ "agent": agent }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Compact the session context.
+    pub async fn compact(&self, session_id: &str) -> Result<(), ServiceError> {
+        self.post_json(&format!("/api/session/{session_id}/compact"), &json!({}))
+            .await?;
+        Ok(())
+    }
+
+    /// Fork a session, optionally before one message.
+    pub async fn fork(
+        &self,
+        session_id: &str,
+        before: Option<&str>,
+    ) -> Result<Value, ServiceError> {
+        let body = match before {
+            Some(before) => json!({ "before": before }),
+            None => json!({}),
+        };
+        let value = self
+            .post_json(&format!("/api/session/{session_id}/fork"), &body)
+            .await?;
+        Ok(unwrap_data(value))
+    }
+
+    /// Create a session and let OpenCode mint its id.
+    pub async fn create_session_auto(
+        &self,
+        title: &str,
+        directory: Option<&str>,
+        permissions: Value,
+    ) -> Result<Value, ServiceError> {
+        let mut body = json!({
+            "title": title,
+            "permissions": permissions,
+        });
+        if let Some(directory) = directory {
+            body["location"] = json!({ "directory": directory });
+        }
+        let value = self.post_json("/api/session", &body).await?;
+        Ok(unwrap_data(value))
+    }
+
+    /// Pending forms for one location.
+    pub async fn pending_forms(&self, directory: &str) -> Result<Vec<Value>, ServiceError> {
+        let path = format!(
+            "/api/form?location%5Bdirectory%5D={}",
+            encode_query(directory)
+        );
+        let value = self.get_json(&path).await?;
+        Ok(value
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Answer one form.
+    pub async fn reply_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &Value,
+    ) -> Result<(), ServiceError> {
+        self.post_json(
+            &format!("/api/session/{session_id}/form/{form_id}/reply"),
+            &json!({ "answer": answer }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// One-shot text generation in the session's context.
+    pub async fn generate_text(
+        &self,
+        session_id: &str,
+        prompt: &str,
+    ) -> Result<Value, ServiceError> {
+        let value = self
+            .post_json(
+                &format!("/api/session/{session_id}/generate"),
+                &json!({ "prompt": prompt }),
+            )
+            .await?;
+        Ok(unwrap_data(value))
     }
 
     /// `GET /api/session/active`; the map of sessions whose agent is running.
@@ -394,9 +598,22 @@ impl Service {
     }
 
     async fn post_json(&self, path: &str, body: &Value) -> Result<Value, ServiceError> {
+        self.write_json(Method::POST, path, body).await
+    }
+
+    async fn patch_json(&self, path: &str, body: &Value) -> Result<Value, ServiceError> {
+        self.write_json(Method::PATCH, path, body).await
+    }
+
+    async fn write_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, ServiceError> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
-            .request(Method::POST, &url)
+            .request(method.clone(), &url)
             .json(body)
             .send()
             .await
@@ -414,7 +631,7 @@ impl Service {
             })?;
         if !status.is_success() {
             return Err(ServiceError::Http {
-                method: "POST".to_string(),
+                method: method.to_string(),
                 path: path.to_string(),
                 status: status.as_u16(),
                 body: brief(&text),
@@ -461,6 +678,17 @@ fn unwrap_data(value: Value) -> Value {
             object.remove("data").unwrap_or(Value::Null)
         }
         other => other,
+    }
+}
+
+fn array_or_data(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        other => other
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
     }
 }
 

@@ -702,7 +702,7 @@ async fn host_info_names_the_agents_the_computer_serves() {
         .iter()
         .map(|engine| engine["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["dsh", "claude", "codex"]);
+    assert_eq!(ids, vec!["dsh", "claude", "codex", "opencode"]);
     for engine in engines {
         assert!(engine.get("engaged").is_some(), "{engine}");
         assert!(engine.get("available").is_some(), "{engine}");
@@ -2831,9 +2831,10 @@ async fn a_phone_this_host_cannot_name_still_shows() {
 }
 
 #[tokio::test]
-async fn an_unscoped_phone_still_sees_every_agent() {
+async fn an_unscoped_phone_sees_the_legacy_agents() {
     // The older contract: a token with no marker is "the owner's phone", and it
-    // saw all three lists before there was a choice to make.
+    // saw the three lists before there was a choice to make. OpenCode is opt-in,
+    // so an old build that cannot name it keeps the three it knows.
     let (server, store, _core, _fakes, _dir) = start().await;
     let issued = store.issue("iPhone", None).unwrap();
     let (mut socket, _) = connect(server.port(), &issued.token, None).await;
@@ -2842,7 +2843,7 @@ async fn an_unscoped_phone_still_sees_every_agent() {
     assert_eq!(
         sessions["result"]["items"].as_array().unwrap().len(),
         3,
-        "an unscoped connection lists every agent: {sessions}"
+        "an unscoped connection lists the legacy agents: {sessions}"
     );
 
     let workspaces = call(&mut socket, "workspace.list", json!({})).await;
@@ -3098,14 +3099,14 @@ async fn another_agents_approval_is_not_listed_nor_answerable() {
     }
     // The kernel ingests engine events on its own task.
     for _ in 0..50 {
-        if core.snapshot().interactions.len() == 3 {
+        if core.snapshot().interactions.len() == 4 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
         core.snapshot().interactions.len(),
-        3,
+        4,
         "the fakes never landed"
     );
 

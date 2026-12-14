@@ -22,6 +22,9 @@ pub fn check(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Dsh => dsh_items(core),
         EngineId::Claude => claude_items(core),
         EngineId::Codex => codex_items(core),
+        // OpenCode is an external HTTP service; the engine's status line is the
+        // dependency report. There is no file to repair here.
+        EngineId::Opencode => Vec::new(),
     };
     report(engine, items, Vec::new(), None)
 }
@@ -41,12 +44,14 @@ pub async fn repair(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Dsh => repair_dsh(core, &mut changed, &mut error).await,
         EngineId::Claude => repair_claude(core, &mut changed, &mut error),
         EngineId::Codex => repair_codex(core, &mut changed, &mut error).await,
+        EngineId::Opencode => {}
     }
 
     let items = match engine {
         EngineId::Dsh => dsh_items(core),
         EngineId::Claude => claude_items(core),
         EngineId::Codex => codex_items(core),
+        EngineId::Opencode => Vec::new(),
     };
     report(engine, items, changed, error)
 }

@@ -256,10 +256,33 @@ export function Spinner({ size = 14, className }: MarkProps) {
  * Written once here so the sidebar, the guide and an agent's own page cannot
  * disagree about which whale is which.
  */
+/** OpenCode: a terminal prompt in a rounded square. */
+export function OpenCodeMark({ size = 20, className }: MarkProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <rect x="3" y="4" width="18" height="16" rx="4" />
+      <path d="m8 10 2.5 2L8 14" />
+      <path d="M13 15h3" />
+    </svg>
+  )
+}
+
 export const ENGINE_MARKS = {
   dsh: DshMark,
   claude: ClaudeMark,
   codex: CodexMark,
+  opencode: OpenCodeMark,
 } as const
 
 /** A power glyph, for the one item that ends the process. */

@@ -10,6 +10,7 @@
  * `仅桌面窗口可用` and the pages grey their buttons out instead.
  */
 
+import type { EngineId } from './api'
 import { desktopPlatform, type DesktopPlatform } from './platform'
 
 /** Why a check could not answer. The About page turns each code into Chinese. */
@@ -193,7 +194,7 @@ export function panelOpenSettings(): Promise<void> {
 }
 
 /** Hide the panel and bring the window up on the given agent's page. */
-export function panelOpenAgent(engine: 'dsh' | 'claude' | 'codex'): Promise<void> {
+export function panelOpenAgent(engine: EngineId): Promise<void> {
   return call<void>('tray_panel_open_agent', { engine })
 }
 

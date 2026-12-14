@@ -189,10 +189,10 @@ pub fn tray_panel_open_window(app: AppHandle) -> Result<(), String> {
 /// Hide the tray page and open one agent's page in the window.
 ///
 /// The engine is whitelisted before it is interpolated into the script: only
-/// the three known engines may ever be named in the navigation event.
+/// the known engines may ever be named in the navigation event.
 #[tauri::command]
 pub fn tray_panel_open_agent(app: AppHandle, engine: String) -> Result<(), String> {
-    const ENGINES: [&str; 3] = ["dsh", "claude", "codex"];
+    const ENGINES: [&str; 4] = ["dsh", "claude", "codex", "opencode"];
     if !ENGINES.contains(&engine.as_str()) {
         return Err(format!("unknown engine: {engine}"));
     }

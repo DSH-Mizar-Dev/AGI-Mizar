@@ -14,7 +14,7 @@
  * the kernel would reject loudly.
  */
 
-export type EngineId = 'dsh' | 'claude' | 'codex'
+export type EngineId = 'dsh' | 'claude' | 'codex' | 'opencode'
 
 export interface Capabilities {
   attachments: boolean

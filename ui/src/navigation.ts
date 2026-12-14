@@ -22,6 +22,7 @@ export const ENGINE_SURFACES: Record<EngineId, AgentSurface[] | null> = {
   dsh: null,
   claude: ['gui', 'cli'],
   codex: ['gui', 'cli'],
+  opencode: null,
 }
 
 /**
@@ -44,6 +45,7 @@ export const AGENT_TABS: AgentTab[] = [
   { id: 'claude-cli', engine: 'claude', surface: 'cli', name: 'CC CLI' },
   { id: 'codex-gui', engine: 'codex', surface: 'gui', name: 'Codex GUI' },
   { id: 'codex-cli', engine: 'codex', surface: 'cli', name: 'Codex CLI' },
+  { id: 'opencode', engine: 'opencode', surface: null, name: 'OpenCode' },
 ]
 
 export type AgentTabId = (typeof AGENT_TABS)[number]['id']
@@ -84,6 +86,7 @@ export const AGENTS: { engine: EngineId; name: string }[] = [
   { engine: 'dsh', name: 'DSH' },
   { engine: 'claude', name: 'Claude Code' },
   { engine: 'codex', name: 'Codex' },
+  { engine: 'opencode', name: 'OpenCode' },
 ]
 
 /** Whether two pages point at the same place. */

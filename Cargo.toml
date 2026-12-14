@@ -38,6 +38,7 @@ agi-engine = { path = "crates/agi-engine" }
 agi-engine-dsh = { path = "crates/agi-engine-dsh" }
 agi-engine-codex = { path = "crates/agi-engine-codex" }
 agi-engine-claude = { path = "crates/agi-engine-claude" }
+agi-engine-opencode = { path = "crates/agi-engine-opencode" }
 agi-mizar = { path = "crates/agi-mizar" }
 agi-boot = { path = "crates/agi-boot" }
 agi-core = { path = "crates/agi-core" }

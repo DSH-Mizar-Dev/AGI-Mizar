@@ -137,7 +137,7 @@ pub async fn run(config: ProbeConfig) -> Result<ProbeReport> {
         .create_session(
             &requested_id,
             "AGI Mizar OpenCode probe",
-            &directory,
+            Some(&directory),
             permissions,
         )
         .await
