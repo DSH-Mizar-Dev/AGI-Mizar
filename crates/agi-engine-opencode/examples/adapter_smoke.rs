@@ -115,6 +115,22 @@ async fn main() -> anyhow::Result<()> {
     let history = engine.usage_history().await?;
     println!("usage history days: {}", history.len());
 
+    let frozen = engine.read_frozen_settings(&key).await?;
+    println!(
+        "frozen settings: {}/{} effort={:?} permission={}",
+        frozen.provider, frozen.model, frozen.reasoning_effort, frozen.permission
+    );
+    let applied = engine.apply_frozen_settings(&key, &frozen).await?;
+    println!(
+        "applied settings: {}/{} permission={}",
+        applied.provider, applied.model, applied.permission
+    );
+    let plan = engine.goal_plan(&key).await?;
+    println!(
+        "goal plan steps: {:?}",
+        plan.plan.map(|plan| plan.steps.len())
+    );
+
     // Approval round trip: ask for every tool, run one shell command, answer the
     // request through the same path a phone uses, and wait for the next end.
     engine.set_permission(&key, "ask").await?;

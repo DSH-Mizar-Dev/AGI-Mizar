@@ -95,6 +95,22 @@ pub fn session_model_parts(value: &Value) -> Option<ModelParts> {
     })
 }
 
+/// The model an assistant message actually used, when the session row does not
+/// carry one (new sessions that still run on the server's default).
+pub fn model_from_message(message: &Value) -> Option<ModelParts> {
+    let model = message.get("model")?;
+    let provider = model.get("providerID").and_then(Value::as_str)?;
+    let id = model.get("id").and_then(Value::as_str)?;
+    Some(ModelParts {
+        provider: provider.to_string(),
+        model: id.to_string(),
+        variant: model
+            .get("variant")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
 /// `provider/model`, with `#variant` when one is set.
 pub fn model_string(parts: &ModelParts) -> String {
     let mut text = format!("{}/{}", parts.provider, parts.model);

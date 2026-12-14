@@ -554,7 +554,10 @@ async fn probe_settings_capability(
             Ok(Err(_)) | Err(_) => None,
         };
     }
-    if !matches!(engine.id(), EngineId::Claude | EngineId::Codex) {
+    if !matches!(
+        engine.id(),
+        EngineId::Claude | EngineId::Codex | EngineId::Opencode
+    ) {
         return Some(ReadCapability { supported: false });
     }
     match tokio::time::timeout(
@@ -576,7 +579,10 @@ async fn probe_queue_capability(
     // A queue needs both the frozen settings boundary and the frozen turn
     // submission that consumes it. DSH has the former only as a read refusal
     // and no per-turn configuration on `session/prompt`, so it stays closed.
-    if !matches!(engine.id(), EngineId::Claude | EngineId::Codex) {
+    if !matches!(
+        engine.id(),
+        EngineId::Claude | EngineId::Codex | EngineId::Opencode
+    ) {
         return Some(ReadCapability { supported: false });
     }
     match tokio::time::timeout(

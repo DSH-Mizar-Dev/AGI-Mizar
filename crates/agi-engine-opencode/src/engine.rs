@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agi_engine::{
-    Answer, Engine, EngineError, EngineEvent, PromptAcceptance, PromptMode, PromptTurnConfig,
-    PromptTurnObservation, PromptTurnReceipt,
+    Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, GoalPlan, Plan, PlanStep,
+    PromptAcceptance, PromptMode, PromptTurnConfig, PromptTurnObservation, PromptTurnReceipt,
 };
 use agi_protocol::api::{ModelUsage, UsageDay};
 use agi_protocol::domain::{
@@ -1206,6 +1206,114 @@ impl Engine for OpenCodeEngine {
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+        })
+    }
+
+    async fn read_frozen_settings(
+        &self,
+        session: &SessionKey,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        let service = self.service().await?;
+        let value = self.session_value(&service, session).await?;
+        let mut model = mapping::session_model_parts(&value);
+        if model.is_none() {
+            // A session that still runs on the server default may omit `model`
+            // on its row; the last assistant message carries what was used.
+            if let Ok(messages) = service.messages(session.raw()).await {
+                model = messages.iter().rev().find_map(mapping::model_from_message);
+            }
+        }
+        let model = model.ok_or_else(|| EngineError::upstream("OpenCode session has no model"))?;
+        let permissions = mapping::session_permissions(&value);
+        Ok(FrozenPromptSettings {
+            provider: model.provider,
+            model: model.model,
+            reasoning_effort: model.variant,
+            permission: mapping::preset_of(&permissions),
+            approval_policy: Value::Array(permissions),
+        })
+    }
+
+    async fn apply_frozen_settings(
+        &self,
+        session: &SessionKey,
+        settings: &FrozenPromptSettings,
+    ) -> Result<FrozenPromptSettings, EngineError> {
+        let service = self.service().await?;
+        if !settings.provider.is_empty() && !settings.model.is_empty() {
+            let parts = mapping::ModelParts {
+                provider: settings.provider.clone(),
+                model: settings.model.clone(),
+                variant: settings.reasoning_effort.clone(),
+            };
+            service
+                .switch_model(session.raw(), &mapping::model_ref(&parts))
+                .await
+                .map_err(map_service)?;
+        }
+        let rules = mapping::preset_rules(&settings.permission).ok_or_else(|| {
+            EngineError::upstream(format!("unknown permission preset {}", settings.permission))
+        })?;
+        service
+            .update_session(session.raw(), &json!({ "permissions": rules }))
+            .await
+            .map_err(map_service)?;
+        self.refresh_one(&service, session.raw()).await;
+        self.read_frozen_settings(session).await
+    }
+
+    async fn goal_plan(&self, session: &SessionKey) -> Result<GoalPlan, EngineError> {
+        let service = self.service().await?;
+        let messages = service.messages(session.raw()).await.map_err(map_service)?;
+        let mut latest: Option<Vec<PlanStep>> = None;
+        for message in messages {
+            if message.get("type").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let Some(content) = message.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in content {
+                if part.get("type").and_then(Value::as_str) != Some("tool") {
+                    continue;
+                }
+                let Some(name) = part.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !name.to_ascii_lowercase().contains("todo") {
+                    continue;
+                }
+                let Some(todos) = part.pointer("/state/input/todos").and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                let steps: Vec<PlanStep> = todos
+                    .iter()
+                    .filter_map(|todo| {
+                        let content = todo
+                            .get("content")
+                            .or_else(|| todo.get("text"))
+                            .or_else(|| todo.get("title"))
+                            .and_then(Value::as_str)?;
+                        let status = todo
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .replace('-', "_");
+                        Some(PlanStep {
+                            content: content.to_string(),
+                            status,
+                        })
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    latest = Some(steps);
+                }
+            }
+        }
+        Ok(GoalPlan {
+            goal: None,
+            plan: latest.map(|steps| Plan { steps }),
         })
     }
 
