@@ -81,6 +81,7 @@ const ENGINE_NAME: Record<EngineId, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   opencode: 'OpenCode',
+  grok: 'Grok',
 }
 
 function modShortcut(digit: string): string {

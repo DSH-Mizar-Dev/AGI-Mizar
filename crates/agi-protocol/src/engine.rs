@@ -19,6 +19,8 @@ pub enum EngineId {
     Codex,
     /// OpenCode, reached through its local HTTP server.
     Opencode,
+    /// Grok Build CLI, reached through `grok agent stdio` (ACP).
+    Grok,
 }
 
 impl EngineId {
@@ -29,6 +31,7 @@ impl EngineId {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Opencode => "opencode",
+            Self::Grok => "grok",
         }
     }
 
@@ -39,6 +42,7 @@ impl EngineId {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::Opencode),
+            "grok" => Some(Self::Grok),
             _ => None,
         }
     }
@@ -50,12 +54,19 @@ impl EngineId {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
             Self::Opencode => "OpenCode",
+            Self::Grok => "Grok",
         }
     }
 
     /// Every engine, in the order the UI shows them.
-    pub fn all() -> [Self; 4] {
-        [Self::Dsh, Self::Claude, Self::Codex, Self::Opencode]
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Dsh,
+            Self::Claude,
+            Self::Codex,
+            Self::Opencode,
+            Self::Grok,
+        ]
     }
 }
 
@@ -178,5 +189,6 @@ mod tests {
         assert_eq!(EngineId::Claude.label(), "Claude Code");
         assert_eq!(EngineId::Dsh.label(), "DSH");
         assert_eq!(EngineId::Opencode.label(), "OpenCode");
+        assert_eq!(EngineId::Grok.label(), "Grok");
     }
 }

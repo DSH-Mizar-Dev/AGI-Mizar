@@ -730,7 +730,7 @@ async fn host_info_names_the_agents_the_computer_serves() {
         .iter()
         .map(|engine| engine["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["dsh", "claude", "codex", "opencode"]);
+    assert_eq!(ids, vec!["dsh", "claude", "codex", "opencode", "grok"]);
     for engine in engines {
         assert!(engine.get("engaged").is_some(), "{engine}");
         assert!(engine.get("available").is_some(), "{engine}");
@@ -3169,14 +3169,14 @@ async fn another_agents_approval_is_not_listed_nor_answerable() {
     }
     // The kernel ingests engine events on its own task.
     for _ in 0..50 {
-        if core.snapshot().interactions.len() == 4 {
+        if core.snapshot().interactions.len() == fakes.len() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
         core.snapshot().interactions.len(),
-        4,
+        fakes.len(),
         "the fakes never landed"
     );
 

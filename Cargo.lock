@@ -84,6 +84,7 @@ dependencies = [
  "agi-engine-claude",
  "agi-engine-codex",
  "agi-engine-dsh",
+ "agi-engine-grok",
  "agi-engine-opencode",
  "agi-lan",
  "agi-mizar",
@@ -226,6 +227,23 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "agi-engine-grok"
+version = "0.3.1"
+dependencies = [
+ "agi-engine",
+ "agi-platform",
+ "agi-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "uuid",

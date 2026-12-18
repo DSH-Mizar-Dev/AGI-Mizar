@@ -7,6 +7,7 @@ members = [
     "crates/agi-engine-codex",
     "crates/agi-engine-claude",
     "crates/agi-engine-opencode",
+    "crates/agi-engine-grok",
     "crates/agi-hook-shim",
     "crates/agi-mizar",
     "crates/agi-boot",
@@ -39,6 +40,7 @@ agi-engine-dsh = { path = "crates/agi-engine-dsh" }
 agi-engine-codex = { path = "crates/agi-engine-codex" }
 agi-engine-claude = { path = "crates/agi-engine-claude" }
 agi-engine-opencode = { path = "crates/agi-engine-opencode" }
+agi-engine-grok = { path = "crates/agi-engine-grok" }
 agi-mizar = { path = "crates/agi-mizar" }
 agi-boot = { path = "crates/agi-boot" }
 agi-core = { path = "crates/agi-core" }

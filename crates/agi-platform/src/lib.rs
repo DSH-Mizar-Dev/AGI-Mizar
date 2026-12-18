@@ -133,6 +133,19 @@ pub fn opencode_home() -> PathBuf {
     home().join(".config/opencode")
 }
 
+/// Where the Grok CLI keeps sessions, skills and its own config.
+///
+/// `GROK_HOME` is the same override the CLI reads. The default install is
+/// `~/.grok`, and `skills/` sits directly under that directory.
+pub fn grok_home() -> PathBuf {
+    if let Some(directory) = std::env::var_os("GROK_HOME") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    home().join(".grok")
+}
+
 /// The machine's name, as a person would recognise it.
 pub fn host_name() -> String {
     #[cfg(windows)]

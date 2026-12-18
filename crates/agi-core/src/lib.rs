@@ -365,6 +365,8 @@ pub struct EnginePrefs {
     pub codex: bool,
     #[serde(default)]
     pub opencode: bool,
+    #[serde(default)]
+    pub grok: bool,
 }
 
 impl EnginePrefs {
@@ -374,6 +376,7 @@ impl EnginePrefs {
             EngineId::Claude => self.claude,
             EngineId::Codex => self.codex,
             EngineId::Opencode => self.opencode,
+            EngineId::Grok => self.grok,
         }
     }
 
@@ -383,6 +386,7 @@ impl EnginePrefs {
             EngineId::Claude => self.claude = enabled,
             EngineId::Codex => self.codex = enabled,
             EngineId::Opencode => self.opencode = enabled,
+            EngineId::Grok => self.grok = enabled,
         }
     }
 }
@@ -2805,7 +2809,12 @@ impl Core {
                 // `RecordAppended`, which already runs the judge; asking twice
                 // would judge one turn twice. Claude Code and Codex only have
                 // the running edge.
-                if finished && !matches!(key.engine, EngineId::Dsh | EngineId::Opencode) {
+                if finished
+                    && !matches!(
+                        key.engine,
+                        EngineId::Dsh | EngineId::Opencode | EngineId::Grok
+                    )
+                {
                     self.judge_finished_turn(key);
                 }
             }

@@ -135,7 +135,7 @@ impl SessionService {
         let engine = core
             .engine(session.engine)
             .ok_or(SettingsError::Unavailable)?;
-        if matches!(session.engine, EngineId::Claude | EngineId::Codex) {
+        if uses_frozen_settings(session.engine) {
             let live = engine
                 .read_frozen_settings(session)
                 .await
@@ -312,6 +312,18 @@ impl SessionService {
     }
 }
 
+/// Adapters whose next turn is described by a frozen snapshot.
+///
+/// DSH reads that answer from usage instead. Everyone else that the phone is
+/// told can queue (`probe_settings_capability`) has to answer here too, or the
+/// composer is offered a queue and then told the computer never sent settings.
+fn uses_frozen_settings(engine: EngineId) -> bool {
+    matches!(
+        engine,
+        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
+    )
+}
+
 async fn authoritative_configuration(
     core: &Core,
     session: &SessionKey,
@@ -319,7 +331,7 @@ async fn authoritative_configuration(
     let engine = core
         .engine(session.engine)
         .ok_or(SettingsError::Unavailable)?;
-    if matches!(session.engine, EngineId::Claude | EngineId::Codex) {
+    if uses_frozen_settings(session.engine) {
         let frozen = engine
             .read_frozen_settings(session)
             .await

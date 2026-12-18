@@ -278,11 +278,34 @@ export function OpenCodeMark({ size = 20, className }: MarkProps) {
   )
 }
 
+/** Grok: a four-point spark in a circle, distinct from the terminal mark. */
+export function GrokMark({ size = 20, className }: MarkProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7.5v9M7.5 12h9" />
+      <path d="m8.8 8.8 6.4 6.4M15.2 8.8l-6.4 6.4" />
+    </svg>
+  )
+}
+
 export const ENGINE_MARKS = {
   dsh: DshMark,
   claude: ClaudeMark,
   codex: CodexMark,
   opencode: OpenCodeMark,
+  grok: GrokMark,
 } as const
 
 /** A power glyph, for the one item that ends the process. */

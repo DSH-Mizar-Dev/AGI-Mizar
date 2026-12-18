@@ -25,6 +25,9 @@ pub fn check(core: &Core, engine: EngineId) -> DependencyReport {
         // OpenCode is an external HTTP service; the engine's status line is the
         // dependency report. There is no file to repair here.
         EngineId::Opencode => Vec::new(),
+        // The Grok CLI is one binary. Its status line says whether `grok agent
+        // stdio` came up; there is no settings file for this app to repair.
+        EngineId::Grok => Vec::new(),
     };
     report(engine, items, Vec::new(), None)
 }
@@ -45,6 +48,7 @@ pub async fn repair(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Claude => repair_claude(core, &mut changed, &mut error),
         EngineId::Codex => repair_codex(core, &mut changed, &mut error).await,
         EngineId::Opencode => {}
+        EngineId::Grok => {}
     }
 
     let items = match engine {
@@ -52,6 +56,7 @@ pub async fn repair(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Claude => claude_items(core),
         EngineId::Codex => codex_items(core),
         EngineId::Opencode => Vec::new(),
+        EngineId::Grok => Vec::new(),
     };
     report(engine, items, changed, error)
 }

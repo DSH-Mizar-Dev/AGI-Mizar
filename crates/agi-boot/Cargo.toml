@@ -15,6 +15,7 @@ agi-engine-claude = { workspace = true }
 agi-engine-codex = { workspace = true }
 agi-engine-dsh = { workspace = true }
 agi-engine-opencode = { workspace = true }
+agi-engine-grok = { workspace = true }
 agi-mizar = { workspace = true }
 agi-protocol = { workspace = true }
 agi-platform = { workspace = true }

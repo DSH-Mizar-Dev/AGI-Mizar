@@ -33,6 +33,7 @@ const ENGINE_LABEL: Record<EngineId, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   opencode: 'OpenCode',
+  grok: 'Grok',
 }
 
 function runningCount(sessions: Session[], engine: EngineId): number {

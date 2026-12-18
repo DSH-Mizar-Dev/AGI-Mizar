@@ -556,7 +556,7 @@ async fn probe_settings_capability(
     }
     if !matches!(
         engine.id(),
-        EngineId::Claude | EngineId::Codex | EngineId::Opencode
+        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
     ) {
         return Some(ReadCapability { supported: false });
     }
@@ -581,7 +581,7 @@ async fn probe_queue_capability(
     // and no per-turn configuration on `session/prompt`, so it stays closed.
     if !matches!(
         engine.id(),
-        EngineId::Claude | EngineId::Codex | EngineId::Opencode
+        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
     ) {
         return Some(ReadCapability { supported: false });
     }
@@ -743,8 +743,13 @@ fn operation_status_view(record: &OperationRecord) -> Value {
         "operationId": record.operation_id,
         "operationKind": record.kind,
         "status": status,
-        "acceptedRevision": record.accepted_revision,
     });
+    // The phone decodes this as a string, the same way it sends
+    // `expectedRevision`. A JSON number fails the whole receipt, and the
+    // queue then stays on "result unknown" after the turn has finished.
+    if let Some(revision) = record.accepted_revision {
+        view["acceptedRevision"] = json!(revision.to_string());
+    }
     if let Some(result_id) = &record.result_id {
         match record.kind {
             OperationKind::SessionCreate => view["sessionId"] = json!(result_id),
@@ -1628,14 +1633,20 @@ impl MizarServer {
     ) -> Vec<agi_protocol::engine::EngineId> {
         match scope {
             Some(engine) => vec![engine],
-            // OpenCode is an opt-in engine: a phone that has not chosen it
-            // (including an old build that does not know the name) must not see
-            // its sessions in a merged legacy list. `host.info.engines` still
-            // lists it so a picker can offer it; choosing it scopes the
-            // connection and this function then returns it.
+            // OpenCode and Grok are opt-in engines: a phone that has not chosen
+            // one (including an old build that does not know the name) must not
+            // see its sessions in a merged legacy list. `host.info.engines`
+            // still lists them so a picker can offer them; choosing one scopes
+            // the connection and this function then returns it.
             None => agi_protocol::engine::EngineId::all()
                 .into_iter()
-                .filter(|engine| *engine != agi_protocol::engine::EngineId::Opencode)
+                .filter(|engine| {
+                    !matches!(
+                        engine,
+                        agi_protocol::engine::EngineId::Opencode
+                            | agi_protocol::engine::EngineId::Grok
+                    )
+                })
                 .collect(),
         }
     }
@@ -1649,7 +1660,10 @@ impl MizarServer {
     fn in_scope(scope: Option<agi_protocol::engine::EngineId>, session: &SessionKey) -> bool {
         match scope {
             Some(engine) => session.engine == engine,
-            None => session.engine != agi_protocol::engine::EngineId::Opencode,
+            None => !matches!(
+                session.engine,
+                agi_protocol::engine::EngineId::Opencode | agi_protocol::engine::EngineId::Grok
+            ),
         }
     }
 
@@ -7672,6 +7686,7 @@ fn skill_home(engine: EngineId) -> std::path::PathBuf {
         EngineId::Claude => agi_platform::claude_home(),
         EngineId::Codex => agi_platform::codex_home(),
         EngineId::Opencode => agi_platform::opencode_home(),
+        EngineId::Grok => agi_platform::grok_home(),
     }
 }
 
@@ -7756,6 +7771,30 @@ mod tests {
         assert!(catalog_requires_dsh(None, true, true));
         assert!(catalog_requires_dsh(Some(EngineId::Dsh), false, false));
         assert!(!catalog_requires_dsh(Some(EngineId::Codex), true, true));
+    }
+
+    #[test]
+    fn operation_status_revision_is_text() {
+        let record = OperationRecord {
+            operation_id: "op-1".into(),
+            scope: OperationScope::new("srv", None, "dev", "grok", Some("s".into())),
+            kind: OperationKind::QueueDispatch,
+            request_fingerprint: "f".repeat(64),
+            expected_revision: 0,
+            status: OperationStatus::Completed,
+            accepted_revision: Some(0),
+            engine_request_id: Some("op-1".into()),
+            turn_receipt: None,
+            engine_turn_receipt: None,
+            result_id: Some("turn".into()),
+            failure_code: None,
+            reserved_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let view = operation_status_view(&record);
+        assert_eq!(view["acceptedRevision"], json!("0"));
+        assert_eq!(view["status"], json!("completed"));
+        assert!(view.get("acceptedRevision").unwrap().is_string());
     }
 
     #[test]

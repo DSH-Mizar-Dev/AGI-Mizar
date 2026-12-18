@@ -72,4 +72,5 @@ export const ENGINE_INSTALL_HINTS: Record<EngineId, string> = {
   claude: '在终端运行 npm install -g @anthropic-ai/claude-code，再回到这里重新检测。',
   codex: '安装 ChatGPT 应用，或在终端运行 npm i -g @openai/codex，再回到这里重新检测。',
   opencode: '安装 OpenCode 桌面端，或运行 opencode 并保持后台服务启动。',
+  grok: '安装 Grok Build CLI（grok），并在终端完成登录。',
 }

@@ -28,6 +28,7 @@ use agi_engine::Engine;
 use agi_engine_claude::ClaudeEngine;
 use agi_engine_codex::{AppServerConfig, CodexEngine};
 use agi_engine_dsh::DshEngine;
+use agi_engine_grok::{GrokConfig, GrokEngine};
 use agi_engine_opencode::{OpenCodeConfig, OpenCodeEngine};
 use agi_mizar::pairing::PairingCode;
 use agi_mizar::{DeviceStore, MizarServer, RelayClient};
@@ -1017,6 +1018,21 @@ fn discover_local(already: &[EngineId]) -> (Vec<Arc<dyn Engine>>, HashMap<Engine
         }
     }
 
+    // Grok is the local CLI (`grok agent stdio`). Sessions already on disk are
+    // listed once the binary is found; the supervisor reports when stdio is up.
+    if !already.contains(&EngineId::Grok) {
+        if grok_installed() {
+            hosted.push(GrokEngine::new(GrokConfig::default()));
+            tracing::info!("grok adapter attached");
+        } else {
+            missing.insert(
+                EngineId::Grok,
+                "the grok CLI was not found; install Grok Build and sign in".to_string(),
+            );
+            tracing::info!("grok not found — install the CLI");
+        }
+    }
+
     (hosted, missing)
 }
 
@@ -1059,6 +1075,11 @@ fn opencode_installed() -> bool {
         }
     }
     false
+}
+
+/// Whether the Grok CLI is installed where this process can start it.
+fn grok_installed() -> bool {
+    agi_engine_grok::find_binary().is_some()
 }
 
 /// Whether the DSH host exists: the app, its CLI, or its home directory.
