@@ -303,11 +303,7 @@ impl GrokEngine {
         // that through `records`. A session this process loaded or is running
         // is live, so the first scan has to stream.
         let replay = seen == 0 && !projected.records.is_empty() && !ours;
-        let previous = cache
-            .seen_body
-            .get(&item.id)
-            .cloned()
-            .unwrap_or_default();
+        let previous = cache.seen_body.get(&item.id).cloned().unwrap_or_default();
         let revised_at = cache.revised_at.get(&item.id).copied().unwrap_or(0);
         let plan = plan_publish(
             &previous,
@@ -1603,7 +1599,13 @@ mod tests {
     use super::*;
 
     fn message(seq: i64, text: &str) -> Record {
-        Record::message(seq, 1, Some(1), RecordKind::AssistantMessage, text.to_string())
+        Record::message(
+            seq,
+            1,
+            Some(1),
+            RecordKind::AssistantMessage,
+            text.to_string(),
+        )
     }
 
     #[test]
