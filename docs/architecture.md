@@ -409,7 +409,7 @@ macOS 需要 Developer ID + 公证，Windows 需要代码签名证书——脚�
 | **交付文件** | `present` 工具调用 | 模型说"我做完了"时，做的是什么；点开就是文件内容 |
 | **余额** | `account/getState` + `account/getBalance` | 跑一次任务花多少，值不值得再来一次 |
 
-模型与权限是下拉框，目录来自 `session/modelCatalog`（45 个模型）与
+模型与权限是下拉框，目录来自 `models/catalog`（45 个模型）与
 `permissionPresets/catalog`（4 档）。新建、重命名、归档在同一个面板里——它们是同一类动作：
 改变这台电脑上的会话，而不是改变对话。
 
