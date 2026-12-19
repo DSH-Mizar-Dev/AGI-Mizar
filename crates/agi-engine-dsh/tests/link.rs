@@ -1477,3 +1477,67 @@ async fn a_listed_session_without_projections_degrades_to_nothing() {
     assert_eq!(reading.await.unwrap().unwrap(), GoalPlan::default());
     h.handle.abort();
 }
+
+#[tokio::test]
+async fn model_catalog_paths_use_the_current_models_catalog_endpoint() {
+    // DSH 0.3.0-rc.4 exports the model catalogue as `models/catalog`, not the
+    // old `session/modelCatalog`. Both engine views must ask the endpoint the
+    // running host actually registers.
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([])).await;
+
+    let payload = json!({
+        "default": {
+            "provider": "deepseek-account",
+            "model": "deepseek-v4",
+            "reasoningEffort": "high"
+        },
+        "routableProviders": ["deepseek-account"],
+        "groups": [{
+            "id": "deepseek-account",
+            "name": "DeepSeek",
+            "models": [{
+                "id": "deepseek-v4",
+                "name": "DeepSeek V4",
+                "reasoning": {
+                    "efforts": [
+                        { "id": "low", "name": "Low" },
+                        { "id": "high", "name": "High" }
+                    ],
+                    "defaultEffort": "high"
+                }
+            }]
+        }],
+        "failures": []
+    });
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move { engine.model_catalog().await });
+    let frame = h.next_invoke("models/catalog").await;
+    assert_eq!(frame["args"], json!({}));
+    let id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({ "v": 1, "type": "result", "id": id, "ok": true, "value": payload }))
+        .await;
+
+    let catalog = reading.await.unwrap().unwrap();
+    assert_eq!(catalog.default.as_ref().unwrap().model, "deepseek-v4");
+    assert_eq!(catalog.providers[0].name, "DeepSeek");
+    assert_eq!(catalog.providers[0].models[0].efforts.len(), 2);
+
+    let engine = Arc::clone(&h.engine);
+    let listing = tokio::spawn(async move { engine.models().await });
+    let frame = h.next_invoke("models/catalog").await;
+    assert_eq!(frame["args"], json!({}));
+    let id = frame["id"].as_str().unwrap().to_string();
+    h.send(json!({ "v": 1, "type": "result", "id": id, "ok": true, "value": payload }))
+        .await;
+
+    let models = listing.await.unwrap().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "deepseek-account/deepseek-v4");
+    assert_eq!(models[0].label, "DeepSeek V4");
+    assert_eq!(models[0].reasoning, vec!["low", "high"]);
+    h.handle.abort();
+}

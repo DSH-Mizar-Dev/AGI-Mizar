@@ -2437,7 +2437,7 @@ impl Engine for DshEngine {
         // The same call the shipped web UI makes; the catalog is passed through
         // rather than curated, because `auto` appears and disappears with the
         // integration mounted and `custom` is never a selectable row.
-        let value = self.call("session/modelCatalog", json!({})).await?;
+        let value = self.call("models/catalog", json!({})).await?;
         Ok(crate::catalog::model_catalog_from(&value))
     }
 
@@ -2530,7 +2530,7 @@ impl Engine for DshEngine {
         // Measured shape: `{groups: [{id, models: [{id, name, reasoning:
         // {efforts: [{id, name}]}}]}]}`. The group id is the provider, and a
         // model is addressed as `provider/model`.
-        let value = self.call("session/modelCatalog", json!({})).await?;
+        let value = self.call("models/catalog", json!({})).await?;
         let mut models = Vec::new();
         for group in value
             .get("groups")

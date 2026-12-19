@@ -78,7 +78,7 @@ fn to_selection(value: Option<&Value>) -> Option<ModelSelection> {
     })
 }
 
-/// Shape the answer to `session/modelCatalog`.
+/// Shape the answer to `models/catalog`.
 pub fn model_catalog_from(value: &Value) -> ModelCatalog {
     let providers = value
         .get("groups")
