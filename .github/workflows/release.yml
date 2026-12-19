@@ -294,7 +294,7 @@ jobs:
           # tauri-action would upload here are not used: the updater-json job
           # below merges both jobs' signatures into one document. The .sig
           # files are still produced (and uploaded as release assets).
-          uploadUpdaterJson: false
+          includeUpdaterJson: false
           # All resources are staged above. cua-mcp and agi-cua-bridge stay at
           # the fixed Contents/Resources paths the production host expects;
           # cua-js and dsh-mizar carry the runtime and DSH adapter resources.
@@ -426,6 +426,13 @@ jobs:
           fi
           name="$(basename "$sig")"
           asset="${name%.sig}"
+          # tauri-action uploads the universal macOS updater archive with
+          # `_universal` inserted before `.app.tar.gz` (local: `AGI Mizar.app.tar.gz`,
+          # uploaded: `AGI.Mizar_universal.app.tar.gz`). Point latest.json at the
+          # asset GitHub actually serves, or macOS updates 404.
+          case "$asset" in
+            *.app.tar.gz) asset="${asset%.app.tar.gz}_universal.app.tar.gz" ;;
+          esac
           mkdir -p updater-artifacts
           cp "$sig" "updater-artifacts/$name"
           cat > updater-artifacts/updater-manifest.json <<JSON
@@ -636,7 +643,7 @@ jobs:
           prerelease: false
           # The merged manifest is written by the updater-json job; a
           # per-platform latest.json here would be overwritten by the other job.
-          uploadUpdaterJson: false
+          includeUpdaterJson: false
           args: ${{ env.SIGNING_CONFIG != '' && format('--bundles nsis --config {0}', env.SIGNING_CONFIG) || '--bundles nsis' }}
 
       # The NSIS setup.exe's .sig is what the merged latest.json embeds.

@@ -13,14 +13,17 @@ CI), and what to check before pressing “Publish”.
 
 | Asset | Platform | Produced by |
 |---|---|---|
-| `AGI.Mizar.app.tar.gz` + `AGI.Mizar.app.tar.gz.sig` | macOS universal (`darwin-aarch64`, `darwin-x86_64`) | Tauri bundler on `macos-latest` |
+| `AGI.Mizar_universal.app.tar.gz` + `AGI.Mizar_universal.app.tar.gz.sig` | macOS universal (`darwin-aarch64`, `darwin-x86_64`) | Tauri bundler on `macos-latest` |
 | `AGI.Mizar.dmg` | macOS (manual install) | Tauri bundler on `macos-latest` |
 | `AGI.Mizar_<version>_x64-setup.exe` + `.sig` | Windows x64 (`windows-x86_64`) | Tauri bundler on `windows-latest` |
 | `latest.json` | all platforms | `updater-json` job (or the local packaging script) |
 
 GitHub renames uploaded assets: spaces, brackets and braces become dots
-(`AGI Mizar.app.tar.gz` → `AGI.Mizar.app.tar.gz`). The updater links the
-*renamed* asset; never hardcode the name on disk when you write a URL by hand.
+(`AGI Mizar_universal.app.tar.gz` → `AGI.Mizar_universal.app.tar.gz`). For a
+universal macOS build tauri-action also inserts `_universal` before `.app.tar.gz`
+when uploading; the updater links the *served* name, so `latest.json` must use
+`AGI.Mizar_universal.app.tar.gz`. Never hardcode the name on disk when you write a
+URL by hand.
 
 `latest.json` is the file the app polls:
 `https://github.com/ShirazuNagisa/AGI-Mizar/releases/latest/download/latest.json`
@@ -64,12 +67,13 @@ Notes on the job graph:
   announces the previous version offers an update forever). Keep
   `crates/agi-app/tauri.conf.json`'s `version` equal to the workspace version —
   the bundle and `latest.json` both use it.
-- **`uploadUpdaterJson: false` on both `tauri-action` steps** (the input is
-  `uploadUpdaterJson`, not `includeUpdaterJson`; the action warns about unknown
-  inputs but falls back to its default `true`). The action can write a
-  `latest.json` per platform, and two platform jobs would overwrite each other's
-  file (and delete/re-upload the asset in the process). One release-level merge
-  is done by `scripts/updater-json.mjs` instead.
+- **`includeUpdaterJson: false` on both `tauri-action` steps**: the action's input
+  is `includeUpdaterJson` (an older `uploadUpdaterJson` spelling is ignored with a
+  warning and falls back to `true`). The action can write a `latest.json` per
+  platform, and two platform jobs would overwrite each other's file (and
+  delete/re-upload the asset in the process). One release-level merge is done by
+  `scripts/updater-json.mjs` instead; the macOS manifest names the uploaded
+  `_universal.app.tar.gz` asset so the URL in `latest.json` exists.
 - **`.sig` files are still uploaded as release assets**: the signature text is
   also embedded in `latest.json`, but the standalone files are the provenance
   record, and the merge job reads them from the workflow artifacts.
@@ -239,9 +243,9 @@ Shape (Tauri v2 static JSON; the platform keys are `OS-ARCH`):
   "platforms": {
     "darwin-aarch64": {
       "signature": "untrusted comment: …\nRWQ…",
-      "url": "https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar.app.tar.gz"
+      "url": "https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar_universal.app.tar.gz"
     },
-    "darwin-x86_64": { "signature": "…", "url": "…/AGI.Mizar.app.tar.gz" },
+    "darwin-x86_64": { "signature": "…", "url": "…/AGI.Mizar_universal.app.tar.gz" },
     "windows-x86_64": {
       "signature": "…",
       "url": "https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar_0.1.3_x64-setup.exe"
@@ -329,12 +333,13 @@ node --test scripts/updater-json.test.mjs
    run before `updater-json`; a failure in `updater-json` leaves the draft
    without `latest.json` — fix the cause and re-run the job.
 4. Open the draft release and check the asset list:
-   - macOS: `.dmg`, `AGI.Mizar.app.tar.gz`, its `.sig`;
+   - macOS: `.dmg`, `AGI.Mizar_universal.app.tar.gz`, its `.sig`;
    - Windows: `AGI.Mizar_<version>_x64-setup.exe`, its `.sig`;
    - `latest.json`, with all three platform keys and https URLs.
    - the `macos` job's notarization steps should show `Accepted` and
-     `stapler validate` / `spctl` accepted; for macOS `.app` and DMG both must
-     be stapled (not just signed).
+     `stapler validate` must pass; for macOS `.app` and DMG both must be
+     stapled (not just signed); `latest.json` URLs must end in
+     `AGI.Mizar_universal.app.tar.gz` (not `AGI.Mizar.app.tar.gz`).
 5. Inspect `latest.json` (download it, or read the `latest-json` workflow
    artifact). It must not still name the previous version.
 6. Publish the draft. `releases/latest/download/latest.json` only resolves for
