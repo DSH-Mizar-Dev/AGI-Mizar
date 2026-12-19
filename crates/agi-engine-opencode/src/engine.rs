@@ -311,6 +311,7 @@ impl OpenCodeEngine {
             .and_then(Value::as_str)
             .or_else(|| data.pointer("/form/sessionID").and_then(Value::as_str))
             .map(str::to_string);
+        let refresh_session = session_id.clone();
 
         match event_type {
             "session.created"
@@ -421,6 +422,11 @@ impl OpenCodeEngine {
                 }
             }
             _ => {}
+        }
+        if let Some(session_id) = refresh_session.as_deref() {
+            if event_refreshes_records(event_type) {
+                self.refresh_records(service, session_id, false).await;
+            }
         }
         true
     }
@@ -1099,6 +1105,8 @@ impl Engine for OpenCodeEngine {
         let value = self.session_value(&service, session).await?;
         let projection = self.projection_for(&service, session).await?;
         let totals = mapping::tokens(&value);
+        let input_tokens = totals.billed_input();
+        let output_tokens = totals.output_total();
         let steps = projection
             .records
             .iter()
@@ -1109,19 +1117,30 @@ impl Engine for OpenCodeEngine {
             steps,
             llm_ms: 0,
             tool_ms: 0,
-            input_tokens: totals.input,
-            output_tokens: totals.output,
+            input_tokens,
+            output_tokens,
         })
+    }
+
+    async fn turn_usage(&self, session: &SessionKey) -> Result<HashMap<u32, u64>, EngineError> {
+        if session.engine != EngineId::Opencode {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        let service = self.service().await?;
+        let projection = self.projection_for(&service, session).await?;
+        Ok(projection.turn_tokens.into_iter().collect())
     }
 
     async fn usage(&self, session: &SessionKey) -> Result<SessionUsage, EngineError> {
         let service = self.service().await?;
         let value = self.session_value(&service, session).await?;
         let totals = mapping::tokens(&value);
+        let billed_input = totals.billed_input();
+        let output_tokens = totals.output_total();
         let context = service.context_usage(session.raw()).await.ok();
         let model = mapping::session_model_parts(&value);
-        let cache_ratio = if totals.input + totals.cache_read > 0 {
-            totals.cache_read as f64 / (totals.input + totals.cache_read) as f64
+        let cache_ratio = if billed_input > 0 {
+            totals.cache_read as f64 / billed_input as f64
         } else {
             0.0
         };
@@ -1178,14 +1197,14 @@ impl Engine for OpenCodeEngine {
         });
         Ok(SessionUsage {
             token_usage: Some(TokenUsage {
-                uncached_input_tokens: totals.input.saturating_sub(totals.cache_read),
-                output_tokens: totals.output,
+                uncached_input_tokens: totals.input,
+                output_tokens,
                 cache_read_tokens: totals.cache_read,
                 cache_write_tokens: totals.cache_write,
-                billed_input_tokens: totals.input,
+                billed_input_tokens: billed_input,
             }),
             cache_hit: Some(CacheHit {
-                ratio: (totals.input + totals.cache_read > 0).then_some(cache_ratio),
+                ratio: (billed_input > 0).then_some(cache_ratio),
                 display_percent,
             }),
             context: usage_context,
@@ -1345,6 +1364,8 @@ impl Engine for OpenCodeEngine {
                 .map(|model| format!("{}/{}", model.provider, model.model))
                 .unwrap_or_else(|| "unknown".to_string());
             let hour = local_hour(updated).unwrap_or(0);
+            let input_tokens = totals.billed_input();
+            let output_tokens = totals.output_total();
             let day = days.entry(date.clone()).or_insert_with(|| UsageDay {
                 date,
                 messages: 0,
@@ -1354,20 +1375,20 @@ impl Engine for OpenCodeEngine {
                 models: Vec::new(),
             });
             day.messages += messages;
-            day.input_tokens += totals.input;
-            day.output_tokens += totals.output;
+            day.input_tokens += input_tokens;
+            day.output_tokens += output_tokens;
             day.hours[hour as usize] += messages;
             match day.models.iter_mut().find(|entry| entry.model == model) {
                 Some(entry) => {
                     entry.messages += messages;
-                    entry.input_tokens += totals.input;
-                    entry.output_tokens += totals.output;
+                    entry.input_tokens += input_tokens;
+                    entry.output_tokens += output_tokens;
                 }
                 None => day.models.push(ModelUsage {
                     model,
                     messages,
-                    input_tokens: totals.input,
-                    output_tokens: totals.output,
+                    input_tokens,
+                    output_tokens,
                 }),
             }
         }
@@ -1543,6 +1564,27 @@ fn parse_active(value: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// OpenCode 2.6 emits inbox delivery and step/tool lifecycle events rather
+/// than the older `session.message.content.updated` alone. Re-read messages on
+/// these edges so a prompt delivered after `execution.started` is not missed
+/// until the turn ends.
+fn event_refreshes_records(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "session.inbox.delivered"
+            | "session.step.started"
+            | "session.step.ended"
+            | "session.step.failed"
+            | "session.text.ended"
+            | "session.reasoning.ended"
+            | "session.tool.called"
+            | "session.tool.success"
+            | "session.tool.failed"
+            | "shell.started"
+            | "shell.exited"
+    )
+}
+
 fn has_turn_end(projection: &Projection) -> bool {
     // A previous turn's end is not this turn's end. `turns` is the last user
     // turn the projection saw, which is the one the execution event is about.
@@ -1661,4 +1703,34 @@ fn map_service(error: ServiceError) -> EngineError {
 
 fn is_not_found(error: &ServiceError) -> bool {
     matches!(error, ServiceError::Http { status: 404, .. })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inbox_delivery_and_step_events_refresh_records() {
+        for event in [
+            "session.inbox.delivered",
+            "session.step.started",
+            "session.step.ended",
+            "session.step.failed",
+            "session.text.ended",
+            "session.tool.success",
+            "session.tool.failed",
+            "shell.started",
+            "shell.exited",
+        ] {
+            assert!(event_refreshes_records(event), "{event}");
+        }
+        for event in [
+            "session.text.delta",
+            "session.reasoning.delta",
+            "session.execution.started",
+            "session.usage.updated",
+        ] {
+            assert!(!event_refreshes_records(event), "{event}");
+        }
+    }
 }

@@ -49,6 +49,8 @@ pub struct ProjectedRecord {
 pub struct Projection {
     pub records: Vec<ProjectedRecord>,
     pub turns: u32,
+    /// Billed tokens per turn (`input + cache read + cache write + output + reasoning`).
+    pub turn_tokens: BTreeMap<u32, u64>,
     pub messages: usize,
     pub unknown_types: Vec<String>,
     pub skipped_parts: usize,
@@ -68,6 +70,7 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
     let mut out = Projection::default();
     let mut turn: u32 = 0;
     let mut step: u32 = 0;
+    let mut turn_open = false;
     let mut last_created: i64 = 0;
     let mut same_ms_rank: u32 = 0;
 
@@ -98,19 +101,25 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
 
         match message_kind {
             "user" => {
-                turn += 1;
-                step = 0;
-                out.records.push(record(
-                    seq(0),
-                    time,
-                    Some(turn),
-                    None,
-                    RecordKind::TurnStart,
-                    None,
-                    None,
-                    &message_id,
-                    0,
-                ));
+                // A second user message before `idle` is a steer delivered into
+                // the same execution, not a new turn. Only a user message that
+                // opens a fresh execution gets a `TurnStart`.
+                if !turn_open {
+                    turn += 1;
+                    step = 0;
+                    turn_open = true;
+                    out.records.push(record(
+                        seq(0),
+                        time,
+                        Some(turn),
+                        None,
+                        RecordKind::TurnStart,
+                        None,
+                        None,
+                        &message_id,
+                        0,
+                    ));
+                }
                 let mut text = text_of(message).unwrap_or("").to_string();
                 let files = message
                     .get("files")
@@ -133,6 +142,12 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
                 ));
             }
             "assistant" => {
+                if turn > 0 {
+                    let total = crate::mapping::tokens(message).total();
+                    if total > 0 {
+                        *out.turn_tokens.entry(turn).or_default() += total;
+                    }
+                }
                 step += 1;
                 let mut assistant_text = Vec::new();
                 let mut tools = Vec::new();
@@ -216,22 +231,21 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
                 }
             }
             "idle" => {
-                let outcome = message
-                    .get("outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
-                out.records.push(record(
-                    seq(0),
-                    time,
-                    turn_opt,
-                    None,
-                    RecordKind::TurnEnd,
-                    Some(outcome),
-                    None,
-                    &message_id,
-                    0,
-                ));
+                if turn_open && turn > 0 {
+                    let outcome = idle_reason(message);
+                    out.records.push(record(
+                        seq(0),
+                        time,
+                        Some(turn),
+                        None,
+                        RecordKind::TurnEnd,
+                        Some(outcome),
+                        None,
+                        &message_id,
+                        0,
+                    ));
+                    turn_open = false;
+                }
             }
             "shell" => {
                 let command = message
@@ -477,6 +491,22 @@ fn summarize(kind: &str, message: &Value) -> String {
     }
 }
 
+/// OpenCode's `idle.outcome` uses a different completion vocabulary from the
+/// host's `turn/end.reason.kind`: the host and the phone treat only
+/// `completed` as success, so `succeeded` must be translated here.
+fn idle_reason(message: &Value) -> String {
+    match message
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("succeeded")
+    {
+        "succeeded" | "success" | "completed" => "completed".to_string(),
+        "failed" | "failure" | "error" => "failed".to_string(),
+        "interrupted" | "aborted" | "cancelled" | "canceled" => "interrupted".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn truncate(text: &str, limit: usize) -> String {
     let mut out: String = text.chars().take(limit).collect();
     if text.chars().count() > limit {
@@ -590,9 +620,111 @@ mod tests {
         assert_eq!(projection.turns, 2);
         assert_eq!(projection.records[0].record.turn, Some(1));
         assert_eq!(projection.records[2].record.turn, Some(1));
+        assert_eq!(
+            projection.records[3].record.text.as_deref(),
+            Some("completed")
+        );
         assert_eq!(projection.records[4].record.turn, Some(2));
         assert_eq!(projection.records[6].record.turn, Some(2));
         assert_eq!(projection.records[7].record.turn, Some(2));
+    }
+
+    #[test]
+    fn a_steered_user_message_stays_in_the_open_turn() {
+        let messages = vec![
+            user("msg_u1", 1000, "one"),
+            assistant("msg_a1", 1010, "working", None),
+            user("msg_u2", 1020, "steer"),
+            assistant("msg_a2", 1030, "continued", None),
+            idle("msg_i1", 1040),
+        ];
+        let projection = project(&messages, SeqMode::Ordinal);
+        assert_eq!(projection.turns, 1);
+        let kinds: Vec<RecordKind> = projection
+            .records
+            .iter()
+            .map(|record| record.record.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RecordKind::TurnStart,
+                RecordKind::UserMessage,
+                RecordKind::AssistantMessage,
+                RecordKind::UserMessage,
+                RecordKind::AssistantMessage,
+                RecordKind::TurnEnd,
+            ]
+        );
+        assert!(projection
+            .records
+            .iter()
+            .all(|record| record.record.turn == Some(1)));
+        assert_eq!(projection.records[3].record.text.as_deref(), Some("steer"));
+        assert_eq!(
+            projection.records[5].record.text.as_deref(),
+            Some("completed")
+        );
+    }
+
+    #[test]
+    fn idle_outcomes_use_the_host_completion_vocabulary() {
+        for (outcome, expected) in [
+            ("succeeded", "completed"),
+            ("failed", "failed"),
+            ("interrupted", "interrupted"),
+        ] {
+            let messages = vec![
+                user("msg_u1", 1000, "hello"),
+                json!({
+                    "id": "msg_i1",
+                    "type": "idle",
+                    "time": { "created": 1010 },
+                    "outcome": outcome,
+                }),
+            ];
+            let projection = project(&messages, SeqMode::Ordinal);
+            let end = projection
+                .records
+                .iter()
+                .find(|record| record.record.kind == RecordKind::TurnEnd)
+                .expect("turn end");
+            assert_eq!(end.record.text.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn assistant_tokens_fold_into_the_open_turn() {
+        let messages = vec![
+            user("msg_u1", 1000, "hello"),
+            json!({
+                "id": "msg_a1",
+                "type": "assistant",
+                "time": { "created": 1010 },
+                "content": [{ "type": "text", "text": "working" }],
+                "tokens": {
+                    "input": 100,
+                    "output": 20,
+                    "reasoning": 5,
+                    "cache": { "read": 40, "write": 10 }
+                },
+            }),
+            json!({
+                "id": "msg_a2",
+                "type": "assistant",
+                "time": { "created": 1020 },
+                "content": [{ "type": "text", "text": "done" }],
+                "tokens": {
+                    "input": 7,
+                    "output": 3,
+                    "reasoning": 2,
+                    "cache": { "read": 8, "write": 1 }
+                },
+            }),
+            idle("msg_i1", 1030),
+        ];
+        let projection = project(&messages, SeqMode::Ordinal);
+        assert_eq!(projection.turn_tokens.get(&1), Some(&196));
     }
 
     #[test]

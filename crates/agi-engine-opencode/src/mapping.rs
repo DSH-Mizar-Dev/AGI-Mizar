@@ -34,6 +34,25 @@ pub struct TokenTotals {
     pub cache_write: u64,
 }
 
+impl TokenTotals {
+    /// All billed input: fresh input plus prompt-cache reads and writes.
+    pub fn billed_input(self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    /// All generated tokens; OpenCode reports reasoning separately from output.
+    pub fn output_total(self) -> u64 {
+        self.output.saturating_add(self.reasoning)
+    }
+
+    /// The total the host's per-turn footer shows.
+    pub fn total(self) -> u64 {
+        self.billed_input().saturating_add(self.output_total())
+    }
+}
+
 /// The engine's four permission presets.
 pub const PRESET_DEFAULT: &str = "default";
 pub const PRESET_ASK: &str = "ask";
@@ -632,8 +651,12 @@ mod tests {
         let totals = tokens(&session_json());
         assert_eq!(totals.input, 100);
         assert_eq!(totals.output, 20);
+        assert_eq!(totals.reasoning, 5);
         assert_eq!(totals.cache_read, 40);
         assert_eq!(totals.cache_write, 10);
+        assert_eq!(totals.billed_input(), 150);
+        assert_eq!(totals.output_total(), 25);
+        assert_eq!(totals.total(), 175);
     }
 
     #[test]
