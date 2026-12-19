@@ -181,7 +181,11 @@ export function AboutTab({ version }: { version: string }) {
           title="构建"
           trailing={
             <ListValue selectable>
-              {status === null || status.current === '' ? '—' : status.current}
+              {status !== null && status.current !== ''
+                ? status.current
+                : version === ''
+                  ? '—'
+                  : version}
             </ListValue>
           }
         />

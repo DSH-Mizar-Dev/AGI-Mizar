@@ -17,15 +17,15 @@ test('linux installs into the web profile, the others into desktop', () => {
 test('the printed command names the profile and the published version', () => {
   assert.equal(
     dshPluginCommand('linux'),
-    'dsh plugin --profile web add dsh-mizar@0.9.3',
+    'dsh plugin --profile web add dsh-mizar@0.9.4',
   )
   assert.equal(
     dshPluginCommand('macos'),
-    'dsh plugin --profile desktop add dsh-mizar@0.9.3',
+    'dsh plugin --profile desktop add dsh-mizar@0.9.4',
   )
   assert.equal(
     dshPluginCommand('windows'),
-    'dsh plugin --profile desktop add dsh-mizar@0.9.3',
+    'dsh plugin --profile desktop add dsh-mizar@0.9.4',
   )
 })
 

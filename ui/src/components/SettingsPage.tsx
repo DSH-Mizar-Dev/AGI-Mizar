@@ -1292,7 +1292,16 @@ function AboutSection({ version, kernel }: { version: string; kernel: Kernel }) 
     <div className="mz-border">
       <div className="divide-y divide-ink">
         <AboutRow label="版本" value={version === '' ? '—' : version} />
-        <AboutRow label="构建" value={status === null || status.current === '' ? '—' : status.current} />
+        <AboutRow
+          label="构建"
+          value={
+            status !== null && status.current !== ''
+              ? status.current
+              : version === ''
+                ? '—'
+                : version
+          }
+        />
         <AboutLink
           kernel={kernel}
           label="查看源代码"

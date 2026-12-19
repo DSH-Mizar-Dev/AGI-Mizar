@@ -135,7 +135,7 @@ fi
 [ -x "$BINARY" ] || die "$BINARY is not executable"
 if ! command -v dsh >/dev/null 2>&1; then
   say "note: dsh was not found; the UI will open but the DSH engine stays disconnected"
-  say "      install DSH 0.2.2-rc.5 and dsh-mizar 0.9.3 in the web profile (docs/linux.md)"
+  say "      install DSH 0.3.0-rc.2 and dsh-mizar 0.9.4 in the web profile (docs/linux.md)"
 fi
 
 # A second install on the same port would fight the first one. If our own unit

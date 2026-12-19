@@ -121,6 +121,7 @@ pub async fn bind(
         // real one: it reads the live state through the same API a front end
         // will, so the seam is exercised from the first build.
         .route("/", get(page))
+        .route("/favicon.ico", get(favicon))
         .route("/assets/:file", get(asset))
         // A browser launch boots the UI with an HttpOnly session cookie, so a
         // bookmark or a copied address bar never carries the API token.
@@ -183,6 +184,18 @@ async fn page() -> Response {
             PLACEHOLDER_PAGE.as_bytes().to_vec(),
         )
             .into_response(),
+    }
+}
+
+/// The browser tab icon, embedded beside the page it belongs to.
+async fn favicon() -> Response {
+    match Ui::get("favicon.ico") {
+        Some(embedded) => (
+            [(header::CONTENT_TYPE, "image/x-icon")],
+            embedded.data.into_owned(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

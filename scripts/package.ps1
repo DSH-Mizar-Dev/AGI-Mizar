@@ -35,7 +35,8 @@
         exits.
 
 .PARAMETER Bundles
-    Comma separated bundles: nsis (default), msi, or nsis,msi. MSI needs the
+    Comma separated bundles, or an array: nsis (default), msi, or nsis,msi.
+    Both `-Bundles nsis,msi` and `-Bundles 'nsis,msi'` work. MSI needs the
     WiX toolset cached in %LOCALAPPDATA%\tauri\WixTools314.
 
 .PARAMETER FetchLlama
@@ -105,7 +106,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Bundles = 'nsis',
+    [string[]]$Bundles = @('nsis'),
     [switch]$FetchLlama,
     [string]$Archive,
     [string]$Proxy,
@@ -197,7 +198,12 @@ if (-not $npx) { Fail 'npx is not on PATH; install Node.js 20+ (the Tauri CLI is
 Write-Host ("cargo: {0}" -f ((& $cargo.Source --version) -join ' '))
 Write-Host ("node:  {0}" -f ((& node --version) -join ' '))
 
-$bundleList = @($Bundles.Split(',') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+$bundleList = @(
+    @($Bundles) |
+        ForEach-Object { $_ -split ',' } |
+        ForEach-Object { $_.Trim().ToLowerInvariant() } |
+        Where-Object { $_ }
+)
 if (-not $bundleList) { Fail '-Bundles is empty; use nsis, msi or nsis,msi' }
 foreach ($bundle in $bundleList) {
     if ($bundle -notin @('nsis', 'msi')) {

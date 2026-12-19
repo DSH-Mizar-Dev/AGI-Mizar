@@ -137,8 +137,9 @@ fn install_icon_provider(core: &std::sync::Arc<agi_core::Core>, handle: tauri::A
     core.install_icon_provider(provider);
 }
 
-/// The narrowest the window may get: the 240-point sidebar plus a 720-point
-/// content column, which is where the dashboard's cards still sit three abreast.
+/// The narrowest the window may get: the 256-point sidebar plus a 704-point
+/// content column, where the dashboard's agent cards wrap in their responsive
+/// grid instead of squeezing titles.
 const WINDOW_MIN_WIDTH: f64 = 960.0;
 
 /// The shortest the window may get. A 1080p laptop at 150% has about 672
@@ -439,6 +440,10 @@ fn main() {
     // Before anything that can fail, and before anything that can panic: the
     // banner is the first line of every report from a machine we cannot see.
     startup::init();
+    startup::note(&format!(
+        "bundle: {:?}",
+        tauri::utils::platform::bundle_type()
+    ));
 
     // Start at login is also a thing an operator scripts: an MDM image, a
     // headless setup, a test. The tray checkbox and these flags are the same

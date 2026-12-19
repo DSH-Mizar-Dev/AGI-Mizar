@@ -19,7 +19,7 @@ hook shim + `llama.cpp` 运行时 + 安装包三件事；安装包默认**未签
 | Windows | 10 1903+ 或 11，x64 | 只支持 x64；ARM64 Windows 没有产物 |
 | WebView2 Runtime | Windows 11 自带；Windows 10 可能没有 | 安装包配置是 `downloadBootstrapper`，安装时联网补 |
 | Visual Studio 2022 Build Tools | 勾「使用 C++ 的桌面开发」 | MSVC 链接器 + Windows SDK；签名时 `signtool` 也在 SDK 里 |
-| Rust | stable（workspace `rust-version = 1.82`） | `rustup target` 不需要额外 target，默认就是 `x86_64-pc-windows-msvc` |
+| Rust | stable（workspace `rust-version = 1.90`） | `rustup target` 不需要额外 target，默认就是 `x86_64-pc-windows-msvc` |
 | Node.js | 20+ | Tauri CLI 走 `npx @tauri-apps/cli@2`，**不是** `cargo tauri` |
 | PowerShell | 7 推荐，Windows 10 自带 5.1 也能跑 | 两个 `.ps1` 脚本 |
 
@@ -48,8 +48,12 @@ resource path `resources\agi-mizar-hook.exe` doesn't exist
 resource path `resources\bin` doesn't exist
 ```
 
-也就是说：**Windows 上不只是打包，连 `cargo build -p agi-app`、`cargo test --all`、`cargo clippy`
-都需要这两个路径先存在**。三种准备方式，按用途选：
+洁净检出上，Windows 的 debug profile（`cargo check` / `cargo clippy` / `cargo test`）不需要
+先准备资源：`crates/agi-app/build.rs` 在目标为 Windows 且 `PROFILE=debug` 时，若
+`crates/agi-app/resources/agi-mizar-hook.exe` 不存在会创建 0 字节占位文件，若
+`crates/agi-app/resources/bin` 不存在会创建空目录；已有的真实文件/目录绝不覆盖。因此 debug
+编译/测试可直接跑。**release profile 不会自动造占位**：`cargo build --release` / 打包仍需要
+真实的 hook shim 和 llama.cpp 运行时（下面是准备方式）。三种准备方式，按用途选：
 
 ### A. 要真的跑模型 / 出安装包（推荐）
 
@@ -62,7 +66,10 @@ cargo run -p agi-app
 
 或者一步到位：`scripts\package.ps1 -FetchLlama`（它会做上面全部 + 出安装包，见 §4）。
 
-### B. 只想编译 / 跑测试，不跑模型（CI 用这个）
+### B. 只想编译 / 跑测试，不跑模型
+
+洁净检出的 Windows debug 编译/测试现在会自动占位（见上），不再必须先跑这一步。
+需要显式占位或干跑打包流程时仍可用：
 
 ```powershell
 scripts\fetch-llama.ps1 -Stub
@@ -116,6 +123,7 @@ cd ui; npm ci; npm run build                      # 改前端之后：ui/dist �
 ```powershell
 scripts\package.ps1 -FetchLlama              # 默认 NSIS 安装包
 scripts\package.ps1 -Bundles nsis,msi        # 额外出 MSI（需要 WiX，见 §6）
+scripts\package.ps1 -Bundles 'nsis,msi'      # 等价的单字符串写法
 scripts\package.ps1 -Archive D:\downloads\llama-b12000-bin-win-cpu-x64.zip
 $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content .\updater.key -Raw
 scripts\package.ps1 -WithUpdater             # 要求 key 存在，产出 .sig + latest.json
@@ -123,7 +131,7 @@ scripts\package.ps1 -WithUpdater             # 要求 key 存在，产出 .sig +
 
 | 参数 | 含义 |
 |---|---|
-| `-Bundles` | `nsis`（默认）/ `msi` / `nsis,msi`；其他值报错 |
+| `-Bundles` | `nsis`（默认）/ `msi` / `nsis,msi`；`-Bundles nsis,msi` 与 `-Bundles 'nsis,msi'` 均可；其他值报错 |
 | `-FetchLlama` | 打包前调用 `fetch-llama.ps1`（固定版本 + SHA256） |
 | `-Archive` / `-Proxy` / `-Force` | 透传给 `fetch-llama.ps1` |
 | `-WithUpdater` | 要求 `TAURI_SIGNING_PRIVATE_KEY` 或 `TAURI_SIGNING_PRIVATE_KEY_PATH`；没有就失败 |

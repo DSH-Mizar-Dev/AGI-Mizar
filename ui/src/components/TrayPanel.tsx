@@ -10,6 +10,14 @@ import { ENGINE_MARKS, RingMark } from '@/icons'
 import { enginePhase, enginePhaseDot, enginePhaseLabel } from '@/lib/engine-status'
 import { AGENTS } from '@/navigation'
 import { applyPlatform } from '@/platform'
+import {
+  panelHide,
+  panelOpenAgent,
+  panelOpenSettings,
+  panelOpenWindow,
+  panelResize,
+  quitApp,
+} from '@/shell'
 
 /**
  * The tray page.
@@ -66,9 +74,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
     if (element === null) return
     const frame = requestAnimationFrame(() => {
       const height = Math.ceil(element.getBoundingClientRect().height)
-      void import('@/shell')
-        .then(({ panelResize }) => panelResize(height))
-        .catch(() => {})
+      void panelResize(height).catch(() => {})
     })
     return () => cancelAnimationFrame(frame)
   }, [snapshot, serverConnected])
@@ -94,9 +100,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       event.preventDefault()
-      void import('@/shell')
-        .then(({ panelHide }) => panelHide())
-        .catch(() => {})
+      void panelHide().catch(() => {})
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -128,9 +132,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
     } else if (event.key === 'Escape') {
       // Mark it handled: the window-level fallback checks `defaultPrevented`.
       event.preventDefault()
-      void import('@/shell')
-        .then(({ panelHide }) => panelHide())
-        .catch(() => {})
+      void panelHide().catch(() => {})
     }
     // Enter and Space are left to the focused button's native behaviour.
   }
@@ -161,11 +163,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
           type="button"
           data-panel-item
           role="menuitem"
-          onClick={() =>
-            void import('@/shell')
-              .then(({ panelOpenWindow }) => panelOpenWindow())
-              .catch(() => {})
-          }
+          onClick={() => void panelOpenWindow().catch(() => {})}
           className="flex h-8 w-full items-center gap-2 rounded-md px-2 hover:bg-accent"
         >
           <RingMark size={14} />
@@ -191,11 +189,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
                 type="button"
                 data-panel-item
                 role="menuitem"
-                onClick={() =>
-                  void import('@/shell')
-                    .then(({ panelOpenAgent }) => panelOpenAgent(agent.engine))
-                    .catch(() => {})
-                }
+                onClick={() => void panelOpenAgent(agent.engine).catch(() => {})}
                 className="flex h-11 w-full items-center gap-2.5 rounded-md px-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground">
@@ -257,11 +251,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
           size="sm"
           data-panel-item
           role="menuitem"
-          onClick={() =>
-            void import('@/shell')
-              .then(({ panelOpenSettings }) => panelOpenSettings())
-              .catch(() => {})
-          }
+          onClick={() => void panelOpenSettings().catch(() => {})}
           className="h-8 w-full justify-start gap-2 px-2 text-[13px] font-normal"
         >
           <Settings className="size-3.5" aria-hidden />
@@ -273,11 +263,7 @@ export function TrayPanel({ kernel }: { kernel: Kernel }) {
           size="sm"
           data-panel-item
           role="menuitem"
-          onClick={() =>
-            void import('@/shell')
-              .then(({ quitApp }) => quitApp())
-              .catch(() => {})
-          }
+          onClick={() => void quitApp().catch(() => {})}
           className="h-8 w-full justify-start gap-2 px-2 text-[13px] font-normal"
         >
           <Power className="size-3.5" aria-hidden />

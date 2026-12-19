@@ -26,7 +26,7 @@ Linux 版不单独维护一套前端。`agi-daemon` 内嵌的 React 应用就是
 `--beta N` 产出公测包，文件名和 deb 版本带 `beta.N`：
 `agi-mizar-<version>-beta.<n>-linux-x86_64.tar.gz`、
 `agi-mizar_<version>~beta.<n>_amd64.deb`。deb 的 `Version` 与文件名一致
-（正式 `0.3.1`，公测 `0.3.1~beta.1`）；`~` 在 Debian 版本比较里低于空串，
+（正式 `0.3.2`，公测 `0.3.2~beta.1`）；`~` 在 Debian 版本比较里低于空串，
 所以同号正式版比公测版新，apt 可以直接从公测升级到正式版。
 
 `.deb` 的 systemd 用户服务不会在系统级 `postinst` 里启动；**第一次点桌面菜单或运行
@@ -50,8 +50,8 @@ token）、执行 `systemctl --user daemon-reload`、启用并启动服务，然
 - DSH CLI 和 `dsh-mizar` 插件（DSH 引擎需要；没有时 Web UI 能打开，但 DSH 显示未连接）：
 
   ```sh
-  npm i -g @deepseek-ai/dsh@0.2.2-rc.5
-  dsh plugin --profile web add dsh-mizar@0.9.3
+  npm i -g @deepseek-ai/dsh@0.3.0-rc.2
+  dsh plugin --profile web add dsh-mizar@0.9.4
   ```
 
 - 构建时需要 Rust 与 Node/npm
@@ -73,7 +73,7 @@ scripts/linux/install-webui.sh --build
 正式包构建与冒烟测试：
 
 ```sh
-scripts/package-linux.sh --out ../../release/linux-0.3.1
+scripts/package-linux.sh --out ../../release/linux-0.3.2
 scripts/linux/smoke-test.sh --binary target/release/agi-daemon
 ```
 

@@ -54,7 +54,7 @@ function lamp(
 export function AgentStatusCards({ engines, sessions, onOpenAgent }: AgentStatusCardsProps) {
   return (
     <Section title="Agent">
-      <div className="grid grid-cols-2 gap-3 min-[1200px]:grid-cols-5">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-3">
         {AGENTS.map((agent, index) => {
           const status = engines.find((entry) => entry.engine === agent.engine)
           const mine = localSessions(sessions, agent.engine)
@@ -73,13 +73,15 @@ export function AgentStatusCards({ engines, sessions, onOpenAgent }: AgentStatus
             >
               <span className="flex items-center gap-2.5">
                 <Mark size={22} className="shrink-0" />
-                <span className="min-w-0 truncate text-headline">{agent.name}</span>
-                {agent.engine === 'dsh' ? null : (
-                  <Badge variant="outline" size="sm" className="shrink-0">
-                    实验性
-                  </Badge>
-                )}
-                <StatusDot className="ml-auto shrink-0" state={dot.state} label={dot.label} pulse={dot.pulse} />
+                <span className="min-w-0 flex-1 truncate text-headline">{agent.name}</span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {agent.engine === 'dsh' ? null : (
+                    <Badge variant="outline" size="sm">
+                      实验性
+                    </Badge>
+                  )}
+                  <StatusDot state={dot.state} label={dot.label} pulse={dot.pulse} />
+                </span>
               </span>
               <span className="mt-4 flex items-baseline">
                 <span className="text-display tabular-nums">

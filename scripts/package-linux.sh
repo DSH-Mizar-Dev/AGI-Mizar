@@ -161,8 +161,8 @@ No root, relay or nginx changes.
 
 - Linux with systemd user session, \`curl\`, and \`xdg-open\` (or \`gio open\`).
 - DSH CLI + \`dsh-mizar\` plugin for the DSH engine:
-  \`npm i -g @deepseek-ai/dsh@0.2.2-rc.5\` then
-  \`dsh plugin --profile web add dsh-mizar@0.9.3\`.
+  \`npm i -g @deepseek-ai/dsh@0.3.0-rc.2\` then
+  \`dsh plugin --profile web add dsh-mizar@0.9.4\`.
   Without them the UI opens but DSH is disconnected.
 
 ## Headless

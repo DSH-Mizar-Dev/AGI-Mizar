@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Outbound Mizar v1 client for same-account remote agents"
 
 [dependencies]
-agi-protocol = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -16,7 +15,6 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-tracing = { workspace = true }
 
 [dev-dependencies]
 agi-platform = { workspace = true }

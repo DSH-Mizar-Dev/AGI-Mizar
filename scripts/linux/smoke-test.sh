@@ -69,6 +69,11 @@ fail() { echo "smoke-test: FAIL: $1" >&2; exit 1; }
   || fail "state without auth was not 401"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q '<title>AGI Mizar</title>' \
   || fail "UI page has no AGI Mizar title"
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'rel="icon" href="/favicon.ico"' \
+  || fail "UI page has no favicon link"
+[ "$(curl -s -o "$TMP/favicon.ico" -w '%{http_code}' "http://127.0.0.1:$PORT/favicon.ico")" = "200" ] \
+  || fail "favicon was not 200"
+[ -s "$TMP/favicon.ico" ] || fail "favicon is empty"
 
 curl -sS -D "$TMP/launch.headers" -o /dev/null -c "$COOKIES" \
   "http://127.0.0.1:$PORT/launch?token=$TOKEN" >/dev/null

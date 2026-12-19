@@ -79,7 +79,7 @@ export function Sidebar({
   const showBrand = isWindows() || desktopPlatform() === 'linux'
 
   return (
-    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
       <div className={cn('flex h-(--header-h) shrink-0 items-center', showBrand && 'px-4')} {...topDrag}>
         {showBrand && (
           <span className="flex items-center gap-2">

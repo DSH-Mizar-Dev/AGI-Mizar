@@ -29,5 +29,44 @@ export default defineConfig({
     // The kernel embeds this directory; a single chunk keeps the embed simple.
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Split the vendor libraries the app never changes out of the app
+        // chunk, so a page edit does not re-download React, motion or icons
+        // and no single chunk trips Vite's 500 kB warning.
+        manualChunks(id) {
+          const path = id.replace(/\\/g, '/')
+          if (!path.includes('/node_modules/')) return
+          const inPackage = (name: string) => path.includes(`/node_modules/${name}/`)
+          if (inPackage('react') || inPackage('react-dom') || inPackage('scheduler')) {
+            return 'react'
+          }
+          if (
+            inPackage('motion') ||
+            inPackage('motion-dom') ||
+            inPackage('motion-utils') ||
+            inPackage('framer-motion')
+          ) {
+            return 'motion'
+          }
+          if (inPackage('lucide-react')) return 'icons'
+          if (
+            path.includes('/node_modules/@radix-ui/') ||
+            path.includes('/node_modules/@number-flow/') ||
+            inPackage('radix-ui') ||
+            inPackage('number-flow') ||
+            inPackage('esm-env') ||
+            inPackage('cmdk') ||
+            inPackage('sonner') ||
+            inPackage('class-variance-authority') ||
+            inPackage('clsx') ||
+            inPackage('tailwind-merge')
+          ) {
+            return 'ui'
+          }
+          return 'vendor'
+        },
+      },
+    },
   },
 })

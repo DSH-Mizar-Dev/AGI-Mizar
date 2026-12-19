@@ -19,7 +19,7 @@ import type { EngineId } from './api'
 export const DSH_PLUGIN_VERSION = '0.9.0'
 
 /** The version the printed install command asks npm for. */
-export const DSH_PLUGIN_INSTALL_VERSION = '0.9.3'
+export const DSH_PLUGIN_INSTALL_VERSION = '0.9.4'
 
 /** The three desktops the shell reports on `<html data-platform>`. */
 export type UiPlatform = 'macos' | 'windows' | 'linux'

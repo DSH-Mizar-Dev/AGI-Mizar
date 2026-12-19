@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agi-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-boot",
  "agi-computer-use",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "agi-boot"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-core",
  "agi-engine",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "agi-computer-use"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "agi-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-computer-use",
  "agi-engine",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "agi-daemon"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-boot",
  "agi-core",
@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "agi-engine"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-platform",
  "agi-protocol",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "agi-engine-claude"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-engine",
  "agi-platform",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "agi-engine-codex"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-engine",
  "agi-platform",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "agi-engine-dsh"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-engine",
  "agi-protocol",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "agi-engine-grok"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-engine",
  "agi-platform",
@@ -246,12 +246,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
 name = "agi-engine-opencode"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-engine",
  "agi-protocol",
@@ -272,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "agi-hook-shim"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-platform",
  "serde_json",
@@ -280,10 +279,9 @@ dependencies = [
 
 [[package]]
 name = "agi-lan"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-platform",
- "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
  "mdns-sd",
@@ -295,13 +293,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "x25519-dalek",
 ]
 
 [[package]]
 name = "agi-layout"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-protocol",
  "async-trait",
@@ -313,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "agi-mizar"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-core",
  "agi-engine",
@@ -348,10 +345,9 @@ dependencies = [
 
 [[package]]
 name = "agi-peer"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-platform",
- "agi-protocol",
  "anyhow",
  "futures-util",
  "reqwest 0.12.28",
@@ -361,12 +357,11 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
- "tracing",
 ]
 
 [[package]]
 name = "agi-platform"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "dunce",
  "tempfile",
@@ -377,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "agi-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -386,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "agi-remote"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agi-platform",
  "anyhow",

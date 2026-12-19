@@ -9,9 +9,9 @@ description = "The platform seam: home directory, PATH lookup, launch rules, URL
 
 [dependencies]
 tokio = { workspace = true }
-dunce = "1"
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1"
 winreg = "0.56"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

@@ -86,33 +86,41 @@ fi
 # it into ~/.claude/settings.json, so it has to exist where the bundle puts it.
 # It goes in as a Tauri resource — resources are signed and notarized with the
 # bundle, which a file copied in afterwards would not be.
-cargo build --release -p agi-hook-shim
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-SHIM="$TARGET_DIR/release/agi-mizar-hook"
-if [[ "${1:-}" == "--universal" ]]; then
-  SHIM="$TARGET_DIR/universal-apple-darwin/release/agi-mizar-hook"
-fi
 mkdir -p crates/agi-app/resources
-cp "$SHIM" crates/agi-app/resources/agi-mizar-hook
+if [[ "${1:-}" == "--universal" ]]; then
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  cargo build --release -p agi-hook-shim --target aarch64-apple-darwin
+  cargo build --release -p agi-hook-shim --target x86_64-apple-darwin
+  lipo -create -output crates/agi-app/resources/agi-mizar-hook \
+    "$TARGET_DIR/aarch64-apple-darwin/release/agi-mizar-hook" \
+    "$TARGET_DIR/x86_64-apple-darwin/release/agi-mizar-hook"
+else
+  cargo build --release -p agi-hook-shim
+  cp "$TARGET_DIR/release/agi-mizar-hook" crates/agi-app/resources/agi-mizar-hook
+fi
 chmod +x crates/agi-app/resources/agi-mizar-hook
 
 # The remote-agent sidecar. It is what the settings-page install button runs,
 # so it has to be inside the signed bundle, not a path the user happened to
-# build in a target directory.
-cargo build --release -p agi-remote
-REMOTE="$TARGET_DIR/release/agi-remote"
-if [[ "${1:-}" == "--universal" ]]; then
-  REMOTE="$TARGET_DIR/universal-apple-darwin/release/agi-remote"
-fi
+# build in a target directory. A universal bundle needs a universal sidecar.
 mkdir -p crates/agi-app/resources/bin
-cp "$REMOTE" crates/agi-app/resources/bin/agi-remote
+if [[ "${1:-}" == "--universal" ]]; then
+  cargo build --release -p agi-remote --target aarch64-apple-darwin
+  cargo build --release -p agi-remote --target x86_64-apple-darwin
+  lipo -create -output crates/agi-app/resources/bin/agi-remote \
+    "$TARGET_DIR/aarch64-apple-darwin/release/agi-remote" \
+    "$TARGET_DIR/x86_64-apple-darwin/release/agi-remote"
+else
+  cargo build --release -p agi-remote
+  cp "$TARGET_DIR/release/agi-remote" crates/agi-app/resources/bin/agi-remote
+fi
 chmod +x crates/agi-app/resources/bin/agi-remote
 
 TARGET_ARGS=()
 if [[ "${1:-}" == "--universal" ]]; then
   # One bundle that runs natively on both Apple Silicon and Intel. The CLI builds
   # both and lipos them; it needs both targets installed.
-  rustup target add aarch64-apple-darwin x86_64-apple-darwin
   TARGET_ARGS=(--target universal-apple-darwin)
 fi
 
@@ -175,7 +183,7 @@ fi
 
 set +e
 cargo tauri build ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
-  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/cua-mcp\":\"cua-mcp\",\"resources/agi-cua-bridge\":\"agi-cua-bridge\",\"resources/bin\":\"bin\",\"resources/dsh-mizar\":\"dsh-mizar\"}}}"
+  --config "{\"bundle\":{\"createUpdaterArtifacts\":${UPDATER_ARTIFACTS},\"resources\":{\"resources/agi-mizar-hook\":\"agi-mizar-hook\",\"resources/cua-mcp\":\"cua-mcp\",\"resources/agi-cua-bridge\":\"agi-cua-bridge\",\"resources/cua-js\":\"cua-js\",\"resources/bin\":\"bin\",\"resources/dsh-mizar\":\"dsh-mizar\"}}}"
 BUNDLE_STATUS=$?
 set -e
 

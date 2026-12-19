@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 agi-platform = { workspace = true }
-anyhow = { workspace = true }
 base64 = "0.22"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 mdns-sd = "0.13"
@@ -18,7 +17,6 @@ sha2 = { workspace = true }
 snow = "0.9"
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
