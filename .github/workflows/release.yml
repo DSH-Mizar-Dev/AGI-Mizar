@@ -20,6 +20,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The DSH helper plugin's compiled lib/ is staged into the app bundle as
+      # resources/dsh-mizar/lib. The desktop repository does not contain the
+      # plugin source, so check out the pinned plugin library the same way the
+      # kernel CI checks out the shared state-frame fixture.
+      - name: Check out the DSH helper plugin library
+        uses: actions/checkout@v4
+        with:
+          repository: ShirazuNagisa/DSH-Mizar
+          ref: 45c187d7f33685a442a1fee6abf57acc5ce5091a
+          path: .ci-shared/dsh
+          sparse-checkout: lib
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -186,13 +200,6 @@ jobs:
       # universal resources/bin and ad-hoc signs the Mach-O files. Without this
       # the GitHub build cannot run the model, which package.sh has always
       # staged for local builds.
-      #
-      # Caveat: package.sh re-signs every dylib and the runner with the Developer
-      # ID after the bundler runs (the bundler does not sign Resources/), and
-      # tauri-action has no hook for those files. cua-mcp and agi-cua-bridge are
-      # signed above before the outer app is packed; llama-server / agi-remote
-      # still need the same treatment before claiming this workflow produces a
-      # fully notarized bundle.
       - name: Fetch the pinned llama.cpp runtime
         run: ./scripts/fetch-llama.sh
 
@@ -209,27 +216,65 @@ jobs:
             target/x86_64-apple-darwin/release/agi-remote
           chmod +x crates/agi-app/resources/bin/agi-remote
 
-      # Notarization is optional and this project does not do it. But GitHub
-      # defines a missing secret as an empty string, and Tauri treats "the
-      # variable exists" as "notarization is configured": the v0.2.0 run died
-      # with "Team ID must be at least 3 characters" after a successful
-      # codesign. Export them only when all three are actually present.
+      # The DSH adapter and the Node code-mode runtime are resources the bridge
+      # and DSH expect inside Contents/Resources. Missing them silently strips
+      # Computer Use / code-mode features from an otherwise "updated" build.
+      - name: Stage the DSH plugin and Node code-mode runtime
+        run: |
+          set -euo pipefail
+          test -f .ci-shared/dsh/lib/computer-use.js
+          rm -rf crates/agi-app/resources/dsh-mizar crates/agi-app/resources/cua-js
+          mkdir -p crates/agi-app/resources/dsh-mizar
+          cp -R .ci-shared/dsh/lib crates/agi-app/resources/dsh-mizar/lib
+          cp -R cua-js crates/agi-app/resources/cua-js
+
+      # Notarization needs either Apple ID credentials or an App Store Connect
+      # API key. GitHub defines missing secrets as empty strings, and Tauri
+      # treats an existing-but-empty variable as configured, so only export a
+      # complete set. The API key is written to a runner-temp file because the
+      # bundler expects APPLE_API_KEY_PATH.
       - name: Export notarization variables only when configured
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
+          set -euo pipefail
           if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
             {
               echo "APPLE_ID=${APPLE_ID}"
               echo "APPLE_PASSWORD=${APPLE_PASSWORD}"
               echo "APPLE_TEAM_ID=${APPLE_TEAM_ID}"
+              echo "NOTARIZATION_ENABLED=true"
             } >> "$GITHUB_ENV"
-            echo "notarization: enabled (all three Apple ID values are configured)"
+            echo "notarization: enabled (Apple ID)"
+          elif [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8:-}" ]]; then
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$key_path"
+            chmod 600 "$key_path"
+            {
+              echo "APPLE_API_KEY=${APPLE_API_KEY}"
+              echo "APPLE_API_ISSUER=${APPLE_API_ISSUER}"
+              echo "APPLE_API_KEY_PATH=${key_path}"
+              echo "NOTARIZATION_ENABLED=true"
+            } >> "$GITHUB_ENV"
+            echo "notarization: enabled (App Store Connect API key)"
           else
-            echo "notarization: off (APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are not all configured)"
+            echo "NOTARIZATION_ENABLED=false" >> "$GITHUB_ENV"
+            echo "notarization: off (no complete APPLE_ID trio or APPLE_API key trio)"
           fi
+
+      # Sign every nested Mach-O before tauri-action packs the bundle. The
+      # bundler signs the outer .app but not Resources/, and notarytool rejects
+      # unsigned or ad-hoc nested binaries. The shipping binaries keep the same
+      # Developer ID + hardened runtime + timestamp as the outer app.
+      - name: Sign every staged nested Mach-O
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.CUA_CODESIGN_IDENTITY }}
+        run: scripts/macos-codesign.sh sign crates/agi-app/resources "$APPLE_SIGNING_IDENTITY"
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -251,8 +296,9 @@ jobs:
           # files are still produced (and uploaded as release assets).
           uploadUpdaterJson: false
           # All resources are staged above. cua-mcp and agi-cua-bridge stay at
-          # the fixed Contents/Resources paths the production host expects.
-          args: --target universal-apple-darwin --config '{"bundle":{"resources":{"resources/agi-mizar-hook":"agi-mizar-hook","resources/cua-mcp":"cua-mcp","resources/agi-cua-bridge":"agi-cua-bridge","resources/bin":"bin"}}}'
+          # the fixed Contents/Resources paths the production host expects;
+          # cua-js and dsh-mizar carry the runtime and DSH adapter resources.
+          args: --target universal-apple-darwin --config '{"bundle":{"resources":{"resources/agi-mizar-hook":"agi-mizar-hook","resources/cua-mcp":"cua-mcp","resources/agi-cua-bridge":"agi-cua-bridge","resources/cua-js":"cua-js","resources/bin":"bin","resources/dsh-mizar":"dsh-mizar"}}}'
 
       - name: Verify the universal signed app bundle
         env:
@@ -310,6 +356,10 @@ jobs:
           verify_runtime_timestamp "$cua_mcp"
           verify_runtime_timestamp "$cua_bridge"
 
+          # Every nested Mach-O (llama / remote / hook / sidecars) must carry
+          # the same Developer ID + hardened runtime + timestamp.
+          scripts/macos-codesign.sh verify "$app/Contents" "$APPLE_SIGNING_IDENTITY"
+
           codesign --verify --deep --strict --verbose=2 "$app"
           outer_details="$(codesign --display --verbose=4 "$app" 2>&1)"
           if ! grep -q '^Authority=Developer ID Application:' <<<"$outer_details"; then
@@ -328,6 +378,35 @@ jobs:
             echo "::error::$app has no secure timestamp"
             exit 1
           fi
+          if [[ "${NOTARIZATION_ENABLED:-false}" == "true" ]]; then
+            xcrun stapler validate "$app"
+          else
+            echo "::warning::notarization credentials are not configured; the app was not notarized"
+          fi
+
+      # Tauri notarizes and staples the .app before sealing the updater tar; the
+      # DMG is ours to submit. Sign it, notarize/staple it, verify Gatekeeper,
+      # then replace the draft asset uploaded by tauri-action.
+      - name: Notarize, staple and re-upload the DMG
+        if: env.NOTARIZATION_ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ env.CUA_CODESIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          dmg="$(find target/universal-apple-darwin/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit)"
+          if [[ -z "$dmg" ]]; then
+            echo "::error::tauri-action did not produce a DMG"
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+          codesign --verify --strict --verbose=2 "$dmg"
+          scripts/notarize-macos-artifact.sh "$dmg"
+          tmp="$(mktemp -d)"
+          asset="$(basename "$dmg" | sed 's/ /./g')"
+          cp "$dmg" "$tmp/$asset"
+          gh release upload "$GITHUB_REF_NAME" "$tmp/$asset" --clobber
+          rm -rf "$tmp"
 
       # The .sig file is what the merged latest.json embeds; keep it (and a
       # small manifest naming the platform keys and the asset it belongs to)
@@ -335,6 +414,11 @@ jobs:
       - name: Stage the updater signature
         run: |
           set -euo pipefail
+          archive="$(find target -name '*.app.tar.gz' -print -quit)"
+          if [[ -z "$archive" ]]; then
+            echo "::error::no *.app.tar.gz under target: the updater archive was not produced"
+            exit 1
+          fi
           sig="$(find target -name '*.app.tar.gz.sig' -print -quit)"
           if [[ -z "$sig" ]]; then
             echo "::error::no *.app.tar.gz.sig under target: the bundle was not signed. Is TAURI_SIGNING_PRIVATE_KEY valid?"

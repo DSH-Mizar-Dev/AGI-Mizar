@@ -33,9 +33,11 @@ of the pipeline is that `latest.json` exists.
 ## 2. The workflow
 
 ```
-tag push v* 
-   ├─ macos        create draft release, build universal .app/.dmg,
-   │               sign updater artifacts, upload .sig to the workflow
+tag push v*
+   ├─ macos        create draft release, stage hook / llama / remote-agent /
+   │               dsh-mizar / cua-js, sign every nested Mach-O, build
+   │               universal .app/.dmg + updater .app.tar.gz, notarize & staple
+   │               app and DMG, sign updater artifacts, upload .sig to the workflow
    ├─ windows      (needs: macos — the draft exists by then) build NSIS,
    │               sign updater artifact, upload .sig to the workflow
    └─ updater-json (needs: macos + windows, ubuntu-latest, contents: write)
@@ -43,6 +45,15 @@ tag push v*
                    write merged latest.json →
                    gh release upload "$GITHUB_REF_NAME" latest.json --clobber
 ```
+
+macOS signing order matters: `scripts/macos-codesign.sh sign` signs every staged Mach-O in
+`crates/agi-app/resources` (hook, cua-mcp, agi-cua-bridge, llama runtime, agi-remote) with
+Developer ID + hardened runtime + timestamp *before* Tauri packs and signs the outer `.app`.
+`tauri-action` then builds `.app`, notarizes/staples it (when Apple ID or App Store Connect API
+key credentials are present), creates the DMG and the updater `.app.tar.gz` from the same bundle;
+the workflow signs and notarizes/staple the DMG afterwards and replaces the draft asset. The macOS
+resources map includes `cua-js` and `dsh-mizar` alongside the hook/sidecars/bin, and the DSH
+plugin lib is checked out from the pinned `ShirazuNagisa/DSH-Mizar` commit.
 
 Notes on the job graph:
 
@@ -165,7 +176,8 @@ is optional and env-gated.
 | `TAURI_SIGNING_PRIVATE_KEY` | **yes** | minisign private key that signs the updater artifacts. Either the key content or, for the Tauri CLI, a path (`TAURI_SIGNING_PRIVATE_KEY_PATH` locally). |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | only if the key is encrypted | password for the private key |
 | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD` | **yes for the macOS bundle** | Developer ID Application certificate (base64 `.p12`) and its export password. Without them the macOS job now fails in its first minute; before the preflight was added it built for twenty minutes and then died in `security import` with "Unable to decode the provided data", because GitHub defines the variables as empty strings rather than leaving them unset. |
-| `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | no | code signing / notarization by the Tauri CLI |
+| `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | no | optional Apple ID notarization trio exported to Tauri only when all three are set |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_P8` | no (one of the two notarization logins is required for a notarized release) | App Store Connect API key login: key ID (`6UUSRSMSRW`-style), issuer UUID, and the full contents of `AuthKey_<id>.p8`. The workflow writes the `.p8` to `$RUNNER_TEMP` (0600) and exports `APPLE_API_KEY_PATH` for Tauri and `notarytool`. |
 | `WINDOWS_CERTIFICATE_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` | no | Authenticode `.pfx`; imported into `CurrentUser\My`, thumbprint handed to the bundler |
 | `WINDOWS_THUMBPRINT` | no | certificate already in the runner store (custom runner) |
 
@@ -266,7 +278,13 @@ replace the path segment with the tag, delete the asset and upload it again.
 
 ### Locally
 
-`scripts/package.sh` (macOS) and `scripts/package.ps1 -WithUpdater` (Windows)
+`scripts/package.sh` (macOS) signs every staged nested Mach-O with
+`scripts/macos-codesign.sh` before Tauri bundles the app, so the `.app` and
+updater `.app.tar.gz` carry the same Developer ID signatures; notarization accepts
+either the Apple ID trio or the API key trio (`APPLE_API_KEY`,
+`APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`). `scripts/notarize-macos-artifact.sh`
+can notarize, staple and validate an existing `.app` or `.dmg` with the same
+credentials. `scripts/package.ps1 -WithUpdater` (Windows)
 call the same tool after a successful bundle and write `latest.json` next to the
 bundle:
 
@@ -314,6 +332,9 @@ node --test scripts/updater-json.test.mjs
    - macOS: `.dmg`, `AGI.Mizar.app.tar.gz`, its `.sig`;
    - Windows: `AGI.Mizar_<version>_x64-setup.exe`, its `.sig`;
    - `latest.json`, with all three platform keys and https URLs.
+   - the `macos` job's notarization steps should show `Accepted` and
+     `stapler validate` / `spctl` accepted; for macOS `.app` and DMG both must
+     be stapled (not just signed).
 5. Inspect `latest.json` (download it, or read the `latest-json` workflow
    artifact). It must not still name the previous version.
 6. Publish the draft. `releases/latest/download/latest.json` only resolves for
@@ -323,15 +344,14 @@ node --test scripts/updater-json.test.mjs
 
 ## 6. Known limitations
 
-- **macOS notarization and the bundled llama.cpp runtime**: the release bundle
-  now stages `scripts/fetch-llama.sh` output and the `agi-remote` sidecar in
-  `Contents/Resources/bin`. The bundler does not sign `Resources/`, so those
-  binaries are only ad-hoc signed; `package.sh` re-signs them after the build for
-  local Developer ID releases, but `tauri-action` has no hook between bundling
-  and notarizing. A notarized macOS CI release must therefore sign
-  `Resources/bin` before the app is packed (or accept that notarization will
-  reject it). Today the repository has no Apple secrets, so CI builds are
-  unsigned; this becomes a problem only when Apple signing is enabled.
+- **macOS signing/notarization**: the release pipeline now stages every resource
+  (`agi-mizar-hook`, `cua-mcp`, `agi-cua-bridge`, `cua-js`, `dsh-mizar`, `bin/`),
+  signs every nested Mach-O with Developer ID + hardened runtime + timestamp
+  before Tauri builds, and notarizes/staples both the `.app` (inside
+  `.app.tar.gz`) and the DMG. Notarization requires either the Apple ID trio or
+  the App Store Connect API key trio in §3; without credentials the workflow
+  warns and produces a signed-but-not-notarized bundle. The updater minisign
+  signing is independent of Apple notarization.
 - **Authenticode and `-WithUpdater` locally**: `scripts/package.ps1` applies
   Authenticode **after** the bundler wrote the installer, which changes the file
   bytes the `.sig` covered. The script warns when both are requested. For a
@@ -344,6 +364,6 @@ node --test scripts/updater-json.test.mjs
   release workflow has no Linux job (`linux-package.yml` only uploads a manual
   workflow artifact), so released `latest.json` files have no Linux entry.
 - **CI-only behaviour**: the workflow's macOS/Windows steps cannot be executed on
-  this workstation. They were validated statically (actionlint, YAML parse,
+  this workstation. They are validated statically (actionlint, YAML parse,
   every `run:` block parsed with `bash -n` / the PowerShell parser); the real
   build is verified when the tag is pushed.

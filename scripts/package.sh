@@ -70,6 +70,16 @@ verify_codesign_metadata() {
   fi
 }
 
+has_notarization_credentials() {
+  if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_PATH:-}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
 if ! cargo tauri --version >/dev/null 2>&1; then
   cat >&2 <<'MISSING'
 cargo-tauri is not installed.
@@ -152,6 +162,15 @@ cp -R "$DSH_LIB" crates/agi-app/resources/dsh-mizar/lib
 rm -rf crates/agi-app/resources/cua-js
 cp -R cua-js crates/agi-app/resources/cua-js
 
+# Sign every nested Mach-O before the bundler runs. Tauri signs the outer .app
+# (and notarizes it when credentials are configured); pre-signing the resource
+# tree means the app signature, DMG and updater .app.tar.gz all carry the same
+# Developer ID + hardened runtime + timestamp signatures, and notarization no
+# longer rejects nested binaries.
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  scripts/macos-codesign.sh sign crates/agi-app/resources "$APPLE_SIGNING_IDENTITY"
+fi
+
 # Signing and notarization, when the machine can do them.
 #
 # Tauri's bundler signs and notarizes on its own when these are set. Checking
@@ -160,8 +179,8 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   if ! security find-identity -v -p codesigning | grep -qF "$APPLE_SIGNING_IDENTITY"; then
     echo "warning: APPLE_SIGNING_IDENTITY is not in this keychain; the bundle will be ad-hoc signed" >&2
   fi
-  if [[ -z "${APPLE_ID:-}" || -z "${APPLE_PASSWORD:-}" || -z "${APPLE_TEAM_ID:-}" ]]; then
-    echo "warning: Apple ID credentials are incomplete; the bundle will be signed but not notarized" >&2
+  if ! has_notarization_credentials; then
+    echo "warning: notarization credentials are incomplete; the bundle will be signed but not notarized" >&2
   fi
 else
   echo "note: no APPLE_SIGNING_IDENTITY; the bundle is ad-hoc signed and runs only on this Mac" >&2
@@ -220,25 +239,12 @@ verify_bundle_sidecar_arch "$APP_ARCHS" "$CUA_MCP_BUNDLED"
 verify_bundle_sidecar_arch "$APP_ARCHS" "$CUA_BRIDGE_BUNDLED"
 echo "sidecars: cua-mcp and agi-cua-bridge match app architectures: $APP_ARCHS"
 
+# The resources were signed before the build, so the bundler sealed them into
+# the outer app signature. Verify rather than re-sign here: re-signing after the
+# DMG and updater tarball were written would make the on-disk app differ from
+# the packaged ones and break a stapled notarization ticket.
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  for sidecar in "$CUA_MCP_BUNDLED" "$CUA_BRIDGE_BUNDLED"; do
-    codesign --force --options runtime --timestamp \
-      --sign "$APPLE_SIGNING_IDENTITY" "$sidecar"
-    codesign --verify --strict --verbose=2 "$sidecar"
-    verify_codesign_metadata "$sidecar"
-  done
-
-  if [[ -d "$APP_DIR/Contents/Resources/bin" ]]; then
-    find "$APP_DIR/Contents/Resources/bin" -type f -name '*.dylib' -print0 \
-      | xargs -0 -I{} codesign --force --options runtime --timestamp \
-          --sign "$APPLE_SIGNING_IDENTITY" {}
-    codesign --force --options runtime --timestamp \
-      --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/llama-server"
-    codesign --force --options runtime --timestamp \
-      --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/Resources/bin/agi-remote"
-  fi
-  codesign --force --options runtime --timestamp \
-    --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+  scripts/macos-codesign.sh verify "$APP_DIR/Contents" "$APPLE_SIGNING_IDENTITY"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   verify_codesign_metadata "$APP_DIR"
 fi
@@ -254,14 +260,10 @@ fi
 DMG="$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' -print -quit 2>/dev/null || true)"
 if [[ -n "$DMG" ]]; then
   if ! xcrun stapler validate "$DMG" >/dev/null 2>&1; then
-    if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
-      echo "notarizing $DMG"
-      xcrun notarytool submit "$DMG" \
-        --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
-        --wait
-      xcrun stapler staple "$DMG"
+    if has_notarization_credentials; then
+      scripts/notarize-macos-artifact.sh "$DMG"
     else
-      echo "warning: $DMG is not notarized (set APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID)" >&2
+      echo "warning: $DMG is not notarized (set APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID or APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_PATH)" >&2
     fi
   fi
   xcrun stapler validate "$DMG" >/dev/null 2>&1 && echo "dmg: notarized and stapled"
@@ -297,7 +299,7 @@ if [[ "$UPDATER_ARTIFACTS" == true ]]; then
   fi
 fi
 
-if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_ID:-}" ]]; then
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] && has_notarization_credentials; then
   cat <<DONE
 
 Built, signed and notarized. Gatekeeper on another Mac will open it.
