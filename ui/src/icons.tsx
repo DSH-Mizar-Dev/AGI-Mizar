@@ -300,12 +300,35 @@ export function GrokMark({ size = 20, className }: MarkProps) {
   )
 }
 
+/** Antigravity: a symmetric rising-apex chevron above a levitating base bar. */
+export function AntigravityMark({ size = 20, className }: MarkProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <path d="m4 14.5 8-8.5 8 8.5" />
+      <path d="M8 18.5h8" />
+      <path d="M11.2 21h1.6" />
+    </svg>
+  )
+}
+
 export const ENGINE_MARKS = {
   dsh: DshMark,
   claude: ClaudeMark,
   codex: CodexMark,
   opencode: OpenCodeMark,
   grok: GrokMark,
+  antigravity: AntigravityMark,
 } as const
 
 /** A power glyph, for the one item that ends the process. */

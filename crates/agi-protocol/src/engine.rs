@@ -21,6 +21,8 @@ pub enum EngineId {
     Opencode,
     /// Grok Build CLI, reached through `grok agent stdio` (ACP).
     Grok,
+    /// Antigravity CLI, reached through `agy acp --stdio` (ACP).
+    Antigravity,
 }
 
 impl EngineId {
@@ -32,6 +34,7 @@ impl EngineId {
             Self::Codex => "codex",
             Self::Opencode => "opencode",
             Self::Grok => "grok",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -43,6 +46,7 @@ impl EngineId {
             "codex" => Some(Self::Codex),
             "opencode" => Some(Self::Opencode),
             "grok" => Some(Self::Grok),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -55,17 +59,19 @@ impl EngineId {
             Self::Codex => "Codex",
             Self::Opencode => "OpenCode",
             Self::Grok => "Grok",
+            Self::Antigravity => "Antigravity CLI",
         }
     }
 
     /// Every engine, in the order the UI shows them.
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 6] {
         [
             Self::Dsh,
             Self::Claude,
             Self::Codex,
             Self::Opencode,
             Self::Grok,
+            Self::Antigravity,
         ]
     }
 }
@@ -190,5 +196,6 @@ mod tests {
         assert_eq!(EngineId::Dsh.label(), "DSH");
         assert_eq!(EngineId::Opencode.label(), "OpenCode");
         assert_eq!(EngineId::Grok.label(), "Grok");
+        assert_eq!(EngineId::Antigravity.label(), "Antigravity CLI");
     }
 }

@@ -556,7 +556,11 @@ async fn probe_settings_capability(
     }
     if !matches!(
         engine.id(),
-        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
+        EngineId::Claude
+            | EngineId::Codex
+            | EngineId::Opencode
+            | EngineId::Grok
+            | EngineId::Antigravity
     ) {
         return Some(ReadCapability { supported: false });
     }
@@ -581,7 +585,11 @@ async fn probe_queue_capability(
     // and no per-turn configuration on `session/prompt`, so it stays closed.
     if !matches!(
         engine.id(),
-        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
+        EngineId::Claude
+            | EngineId::Codex
+            | EngineId::Opencode
+            | EngineId::Grok
+            | EngineId::Antigravity
     ) {
         return Some(ReadCapability { supported: false });
     }
@@ -1645,6 +1653,7 @@ impl MizarServer {
                         engine,
                         agi_protocol::engine::EngineId::Opencode
                             | agi_protocol::engine::EngineId::Grok
+                            | agi_protocol::engine::EngineId::Antigravity
                     )
                 })
                 .collect(),
@@ -1662,7 +1671,9 @@ impl MizarServer {
             Some(engine) => session.engine == engine,
             None => !matches!(
                 session.engine,
-                agi_protocol::engine::EngineId::Opencode | agi_protocol::engine::EngineId::Grok
+                agi_protocol::engine::EngineId::Opencode
+                    | agi_protocol::engine::EngineId::Grok
+                    | agi_protocol::engine::EngineId::Antigravity
             ),
         }
     }
@@ -7780,6 +7791,7 @@ fn skill_home(engine: EngineId) -> std::path::PathBuf {
         EngineId::Codex => agi_platform::codex_home(),
         EngineId::Opencode => agi_platform::opencode_home(),
         EngineId::Grok => agi_platform::grok_home(),
+        EngineId::Antigravity => agi_platform::antigravity_skills_home(),
     }
 }
 

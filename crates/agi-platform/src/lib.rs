@@ -146,6 +146,31 @@ pub fn grok_home() -> PathBuf {
     home().join(".grok")
 }
 
+/// Where Antigravity CLI keeps its sessions and its own state.
+///
+/// `AGI_AGY_HOME` overrides the default CLI home the same way the CLI's own
+/// environment does.
+pub fn antigravity_cli_home() -> PathBuf {
+    if let Some(directory) = std::env::var_os("AGI_AGY_HOME") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    home().join(".gemini/antigravity-cli")
+}
+
+/// Where Antigravity keeps global skills and its user config.
+///
+/// Antigravity global skills live under `~/.gemini/config/skills/`.
+pub fn antigravity_skills_home() -> PathBuf {
+    if let Some(directory) = std::env::var_os("AGI_AGY_CONFIG_HOME") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    home().join(".gemini/config")
+}
+
 /// The machine's name, as a person would recognise it.
 pub fn host_name() -> String {
     #[cfg(windows)]

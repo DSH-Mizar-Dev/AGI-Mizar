@@ -81,6 +81,7 @@ version = "0.3.2"
 dependencies = [
  "agi-core",
  "agi-engine",
+ "agi-engine-antigravity",
  "agi-engine-claude",
  "agi-engine-codex",
  "agi-engine-dsh",
@@ -176,6 +177,23 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "agi-engine-antigravity"
+version = "0.3.2"
+dependencies = [
+ "agi-engine",
+ "agi-platform",
+ "agi-protocol",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

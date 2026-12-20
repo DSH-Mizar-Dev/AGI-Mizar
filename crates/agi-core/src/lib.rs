@@ -367,6 +367,8 @@ pub struct EnginePrefs {
     pub opencode: bool,
     #[serde(default)]
     pub grok: bool,
+    #[serde(default)]
+    pub antigravity: bool,
 }
 
 impl EnginePrefs {
@@ -377,6 +379,7 @@ impl EnginePrefs {
             EngineId::Codex => self.codex,
             EngineId::Opencode => self.opencode,
             EngineId::Grok => self.grok,
+            EngineId::Antigravity => self.antigravity,
         }
     }
 
@@ -387,6 +390,7 @@ impl EnginePrefs {
             EngineId::Codex => self.codex = enabled,
             EngineId::Opencode => self.opencode = enabled,
             EngineId::Grok => self.grok = enabled,
+            EngineId::Antigravity => self.antigravity = enabled,
         }
     }
 }
@@ -2812,7 +2816,10 @@ impl Core {
                 if finished
                     && !matches!(
                         key.engine,
-                        EngineId::Dsh | EngineId::Opencode | EngineId::Grok
+                        EngineId::Dsh
+                            | EngineId::Opencode
+                            | EngineId::Grok
+                            | EngineId::Antigravity
                     )
                 {
                     self.judge_finished_turn(key);

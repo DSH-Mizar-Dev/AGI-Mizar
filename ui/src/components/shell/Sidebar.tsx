@@ -34,6 +34,7 @@ const ENGINE_LABEL: Record<EngineId, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   grok: 'Grok',
+  antigravity: 'Antigravity CLI',
 }
 
 function runningCount(sessions: Session[], engine: EngineId): number {

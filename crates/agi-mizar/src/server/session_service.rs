@@ -320,7 +320,11 @@ impl SessionService {
 fn uses_frozen_settings(engine: EngineId) -> bool {
     matches!(
         engine,
-        EngineId::Claude | EngineId::Codex | EngineId::Opencode | EngineId::Grok
+        EngineId::Claude
+            | EngineId::Codex
+            | EngineId::Opencode
+            | EngineId::Grok
+            | EngineId::Antigravity
     )
 }
 

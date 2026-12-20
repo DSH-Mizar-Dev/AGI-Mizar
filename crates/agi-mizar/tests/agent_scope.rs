@@ -508,8 +508,10 @@ impl Engine for Fake {
         &self,
         _session: &SessionKey,
     ) -> Result<FrozenPromptSettings, agi_engine::EngineError> {
-        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
-            || self.frozen_unavailable.load(Ordering::SeqCst)
+        if !matches!(
+            self.id,
+            EngineId::Codex | EngineId::Claude | EngineId::Antigravity
+        ) || self.frozen_unavailable.load(Ordering::SeqCst)
         {
             return Err(agi_engine::EngineError::Unsupported {
                 engine: self.id,
@@ -544,8 +546,10 @@ impl Engine for Fake {
         operation_id: &str,
         settings: &FrozenPromptSettings,
     ) -> Result<PromptEngineTurnReceipt, agi_engine::EngineError> {
-        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
-            || self.frozen_unavailable.load(Ordering::SeqCst)
+        if !matches!(
+            self.id,
+            EngineId::Codex | EngineId::Claude | EngineId::Antigravity
+        ) || self.frozen_unavailable.load(Ordering::SeqCst)
         {
             return Err(agi_engine::EngineError::Unsupported {
                 engine: self.id,
@@ -583,8 +587,10 @@ impl Engine for Fake {
         _session: &SessionKey,
         settings: &FrozenPromptSettings,
     ) -> Result<FrozenPromptSettings, agi_engine::EngineError> {
-        if !matches!(self.id, EngineId::Codex | EngineId::Claude)
-            || self.frozen_unavailable.load(Ordering::SeqCst)
+        if !matches!(
+            self.id,
+            EngineId::Codex | EngineId::Claude | EngineId::Antigravity
+        ) || self.frozen_unavailable.load(Ordering::SeqCst)
         {
             return Err(agi_engine::EngineError::Unsupported {
                 engine: self.id,
@@ -730,7 +736,10 @@ async fn host_info_names_the_agents_the_computer_serves() {
         .iter()
         .map(|engine| engine["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["dsh", "claude", "codex", "opencode", "grok"]);
+    assert_eq!(
+        ids,
+        vec!["dsh", "claude", "codex", "opencode", "grok", "antigravity"]
+    );
     for engine in engines {
         assert!(engine.get("engaged").is_some(), "{engine}");
         assert!(engine.get("available").is_some(), "{engine}");
@@ -810,6 +819,12 @@ async fn host_info_names_the_agents_the_computer_serves() {
         .expect("Codex engine");
     assert_eq!(codex["capabilities"]["settings"]["supported"], true);
     assert_eq!(codex["capabilities"]["queue"]["supported"], true);
+    let antigravity = engines
+        .iter()
+        .find(|engine| engine["id"] == "antigravity")
+        .expect("Antigravity engine");
+    assert_eq!(antigravity["capabilities"]["settings"]["supported"], true);
+    assert_eq!(antigravity["capabilities"]["queue"]["supported"], true);
 }
 
 /// A current desktop must not look old just because the one session a probe
@@ -2924,6 +2939,30 @@ async fn an_unscoped_phone_sees_the_legacy_agents() {
     let rows = workspaces["result"]["items"].as_array().unwrap();
     assert_eq!(rows.len(), 3, "one workspace per agent: {workspaces}");
     assert_eq!(workspaces["result"]["complete"], true);
+}
+
+#[tokio::test]
+async fn a_paired_phone_can_ask_for_the_antigravity_agent_on_the_socket() {
+    let (server, store, _core, _fakes, _dir) = start().await;
+    let issued = store.issue("iPhone", None).unwrap();
+    let (mut socket, _) = connect(server.port(), &issued.token, Some("antigravity")).await;
+
+    let sessions = call(&mut socket, "session.list", json!({})).await;
+    let items = sessions["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "only Antigravity's session: {sessions}");
+    assert!(items[0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .starts_with("antigravity:"));
+
+    let workspaces = call(&mut socket, "workspace.list", json!({})).await;
+    assert_eq!(
+        workspaces["type"], "ok",
+        "workspace.list failed: {workspaces}"
+    );
+    let rows = workspaces["result"]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["engine"], "antigravity");
 }
 
 #[tokio::test]

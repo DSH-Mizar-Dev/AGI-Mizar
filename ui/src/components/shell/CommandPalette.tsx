@@ -82,6 +82,7 @@ const ENGINE_NAME: Record<EngineId, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   grok: 'Grok',
+  antigravity: 'Antigravity CLI',
 }
 
 function modShortcut(digit: string): string {

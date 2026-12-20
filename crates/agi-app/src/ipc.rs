@@ -192,7 +192,7 @@ pub fn tray_panel_open_window(app: AppHandle) -> Result<(), String> {
 /// the known engines may ever be named in the navigation event.
 #[tauri::command]
 pub fn tray_panel_open_agent(app: AppHandle, engine: String) -> Result<(), String> {
-    const ENGINES: [&str; 5] = ["dsh", "claude", "codex", "opencode", "grok"];
+    const ENGINES: [&str; 6] = ["dsh", "claude", "codex", "opencode", "grok", "antigravity"];
     if !ENGINES.contains(&engine.as_str()) {
         return Err(format!("unknown engine: {engine}"));
     }

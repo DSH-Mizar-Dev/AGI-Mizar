@@ -28,6 +28,9 @@ pub fn check(core: &Core, engine: EngineId) -> DependencyReport {
         // The Grok CLI is one binary. Its status line says whether `grok agent
         // stdio` came up; there is no settings file for this app to repair.
         EngineId::Grok => Vec::new(),
+        // Antigravity CLI is the same shape: one `agy` binary, reported by the
+        // engine's own status line.
+        EngineId::Antigravity => Vec::new(),
     };
     report(engine, items, Vec::new(), None)
 }
@@ -49,6 +52,7 @@ pub async fn repair(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Codex => repair_codex(core, &mut changed, &mut error).await,
         EngineId::Opencode => {}
         EngineId::Grok => {}
+        EngineId::Antigravity => {}
     }
 
     let items = match engine {
@@ -57,6 +61,7 @@ pub async fn repair(core: &Core, engine: EngineId) -> DependencyReport {
         EngineId::Codex => codex_items(core),
         EngineId::Opencode => Vec::new(),
         EngineId::Grok => Vec::new(),
+        EngineId::Antigravity => Vec::new(),
     };
     report(engine, items, changed, error)
 }

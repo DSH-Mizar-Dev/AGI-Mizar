@@ -819,7 +819,7 @@ mod tests {
             .iter()
             .map(|engine| engine.count)
             .collect();
-        assert_eq!(counts, [1, 2, 1, 1, 1]);
+        assert_eq!(counts, [1, 2, 1, 1, 1, 1]);
     }
 
     #[test]

@@ -24,6 +24,7 @@ export const ENGINE_SURFACES: Record<EngineId, AgentSurface[] | null> = {
   codex: ['gui', 'cli'],
   opencode: null,
   grok: null,
+  antigravity: null,
 }
 
 /**
@@ -48,6 +49,7 @@ export const AGENT_TABS: AgentTab[] = [
   { id: 'codex-cli', engine: 'codex', surface: 'cli', name: 'Codex CLI' },
   { id: 'opencode', engine: 'opencode', surface: null, name: 'OpenCode' },
   { id: 'grok', engine: 'grok', surface: null, name: 'Grok' },
+  { id: 'antigravity', engine: 'antigravity', surface: null, name: 'Antigravity CLI' },
 ]
 
 export type AgentTabId = (typeof AGENT_TABS)[number]['id']
@@ -90,6 +92,7 @@ export const AGENTS: { engine: EngineId; name: string }[] = [
   { engine: 'codex', name: 'Codex' },
   { engine: 'opencode', name: 'OpenCode' },
   { engine: 'grok', name: 'Grok' },
+  { engine: 'antigravity', name: 'Antigravity CLI' },
 ]
 
 /** Whether two pages point at the same place. */

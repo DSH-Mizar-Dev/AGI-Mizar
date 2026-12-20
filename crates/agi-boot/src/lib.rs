@@ -28,6 +28,7 @@ use agi_engine::Engine;
 use agi_engine_claude::ClaudeEngine;
 use agi_engine_codex::{AppServerConfig, CodexEngine};
 use agi_engine_dsh::DshEngine;
+use agi_engine_antigravity::{AntigravityConfig, AntigravityEngine};
 use agi_engine_grok::{GrokConfig, GrokEngine};
 use agi_engine_opencode::{OpenCodeConfig, OpenCodeEngine};
 use agi_mizar::pairing::PairingCode;
@@ -1033,6 +1034,21 @@ fn discover_local(already: &[EngineId]) -> (Vec<Arc<dyn Engine>>, HashMap<Engine
         }
     }
 
+    // Antigravity CLI is the local ACP host (`agy acp --stdio`). Its sessions
+    // are discovered through the process once it starts.
+    if !already.contains(&EngineId::Antigravity) {
+        if antigravity_installed() {
+            hosted.push(AntigravityEngine::new(AntigravityConfig::default()));
+            tracing::info!("antigravity adapter attached");
+        } else {
+            missing.insert(
+                EngineId::Antigravity,
+                "the agy CLI was not found; install Antigravity CLI and sign in".to_string(),
+            );
+            tracing::info!("antigravity not found — install the CLI");
+        }
+    }
+
     (hosted, missing)
 }
 
@@ -1080,6 +1096,11 @@ fn opencode_installed() -> bool {
 /// Whether the Grok CLI is installed where this process can start it.
 fn grok_installed() -> bool {
     agi_engine_grok::find_binary().is_some()
+}
+
+/// Whether the Antigravity CLI is installed where this process can start it.
+fn antigravity_installed() -> bool {
+    agi_engine_antigravity::find_binary().is_some()
 }
 
 /// Whether the DSH host exists: the app, its CLI, or its home directory.
