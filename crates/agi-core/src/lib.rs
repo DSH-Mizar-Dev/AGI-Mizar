@@ -2816,10 +2816,7 @@ impl Core {
                 if finished
                     && !matches!(
                         key.engine,
-                        EngineId::Dsh
-                            | EngineId::Opencode
-                            | EngineId::Grok
-                            | EngineId::Antigravity
+                        EngineId::Dsh | EngineId::Opencode | EngineId::Grok | EngineId::Antigravity
                     )
                 {
                     self.judge_finished_turn(key);

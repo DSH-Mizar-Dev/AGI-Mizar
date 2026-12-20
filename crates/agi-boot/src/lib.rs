@@ -25,10 +25,10 @@ use std::sync::{Arc, Mutex};
 
 use agi_core::{endpoint, server, Core, ServerPrefs};
 use agi_engine::Engine;
+use agi_engine_antigravity::{AntigravityConfig, AntigravityEngine};
 use agi_engine_claude::ClaudeEngine;
 use agi_engine_codex::{AppServerConfig, CodexEngine};
 use agi_engine_dsh::DshEngine;
-use agi_engine_antigravity::{AntigravityConfig, AntigravityEngine};
 use agi_engine_grok::{GrokConfig, GrokEngine};
 use agi_engine_opencode::{OpenCodeConfig, OpenCodeEngine};
 use agi_mizar::pairing::PairingCode;

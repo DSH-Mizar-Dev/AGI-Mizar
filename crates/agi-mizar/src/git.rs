@@ -377,9 +377,7 @@ pub async fn detail(cwd: &str) -> Result<Option<GitDetail>, String> {
     entries.sort_by(|a, b| {
         let a_changed = a.additions + a.deletions;
         let b_changed = b.additions + b.deletions;
-        b_changed
-            .cmp(&a_changed)
-            .then_with(|| a.path.cmp(&b.path))
+        b_changed.cmp(&a_changed).then_with(|| a.path.cmp(&b.path))
     });
     let truncated = entries.len() > DETAIL_ENTRY_LIMIT;
     entries.truncate(DETAIL_ENTRY_LIMIT);
@@ -414,12 +412,7 @@ pub fn validate_relative_path(rel_path: &str) -> bool {
     if rel_path.starts_with('/') || rel_path.starts_with('~') {
         return false;
     }
-    if rel_path
-        .split('/')
-        .next()
-        .unwrap_or_default()
-        .contains(':')
-    {
+    if rel_path.split('/').next().unwrap_or_default().contains(':') {
         return false;
     }
     for segment in rel_path.split('/') {
@@ -576,15 +569,19 @@ pub async fn file_diff(cwd: &str, rel_path: &str) -> Result<Option<GitFileDiff>,
 
     let root_for_read = root.clone();
     let rel_owned = rel_path.to_string();
-    let content = tokio::task::spawn_blocking(move || {
-        read_untracked_bytes(&root_for_read, &rel_owned)
-    })
-    .await
-    .map_err(|error| format!("the git diff task failed: {error}"))?;
+    let content =
+        tokio::task::spawn_blocking(move || read_untracked_bytes(&root_for_read, &rel_owned))
+            .await
+            .map_err(|error| format!("the git diff task failed: {error}"))?;
     let Some(content) = content else {
         return Ok(None);
     };
-    if content.bytes.iter().take(BINARY_PROBE_BYTES).any(|b| *b == 0) {
+    if content
+        .bytes
+        .iter()
+        .take(BINARY_PROBE_BYTES)
+        .any(|b| *b == 0)
+    {
         return Ok(Some(GitFileDiff {
             path: rel_path.to_string(),
             status: GitFileStatus::Untracked,
@@ -982,10 +979,7 @@ fn parse_name_status(bytes: &[u8]) -> HashMap<String, (GitFileStatus, Option<Str
             let Some(path) = fields.next() else {
                 continue;
             };
-            map.insert(
-                String::from_utf8_lossy(path).into_owned(),
-                (status, None),
-            );
+            map.insert(String::from_utf8_lossy(path).into_owned(), (status, None));
         }
     }
     map
@@ -1042,10 +1036,7 @@ fn untracked_lines(path: &Path, length: u64) -> (u64, bool) {
         };
         let chunk = &buffer[..read];
         if read_total < BINARY_PROBE_BYTES as u64 {
-            let probe = std::cmp::min(
-                read,
-                BINARY_PROBE_BYTES.saturating_sub(read_total as usize),
-            );
+            let probe = std::cmp::min(read, BINARY_PROBE_BYTES.saturating_sub(read_total as usize));
             if chunk[..probe].contains(&0) {
                 return (0, true);
             }
@@ -1111,10 +1102,7 @@ fn cap_patch(bytes: &[u8]) -> (String, bool) {
             end = last_newline + 1;
         }
     }
-    let total_newlines = bytes[..end]
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count();
+    let total_newlines = bytes[..end].iter().filter(|byte| **byte == b'\n').count();
     if total_newlines > DIFF_MAX_LINES {
         let mut seen = 0usize;
         for (index, byte) in bytes[..end].iter().enumerate() {
@@ -1183,7 +1171,11 @@ fn synthesize_untracked_diff(
     );
     let mut patch = header.into_bytes();
     patch.extend_from_slice(&body);
-    (String::from_utf8_lossy(&patch).into_owned(), total_lines, truncated)
+    (
+        String::from_utf8_lossy(&patch).into_owned(),
+        total_lines,
+        truncated,
+    )
 }
 
 /// A count field; binary files are written as `-` and count only as a file.

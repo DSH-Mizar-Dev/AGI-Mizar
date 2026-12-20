@@ -409,7 +409,9 @@ async fn git_detail_capability_is_advertised() {
         .as_array()
         .expect("host.info has a capability list");
     assert!(
-        capabilities.iter().any(|cap| cap == "workspace.gitDetail.v1"),
+        capabilities
+            .iter()
+            .any(|cap| cap == "workspace.gitDetail.v1"),
         "{info}"
     );
 }

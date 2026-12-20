@@ -11,19 +11,19 @@ use agi_engine::{
     Answer, Engine, EngineError, EngineEvent, FrozenPromptSettings, GoalPlan, Plan, PlanStep,
     PromptAcceptance, PromptEngineTurnReceipt, PromptMode,
 };
+use agi_protocol::api::UsageDay;
 use agi_protocol::catalog::{
     ModelCatalog, ModelOption, PermissionCatalog, PermissionOption, ProviderGroup, ReasoningEffort,
 };
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, AttachmentKind, Balance, ContextPressure, DeliveredFile,
-    Interaction, InteractionKind, ModelInfo, PermissionPreset, PromptAttachment, Record, RecordKind,
-    Session, SessionKey, SessionStats, Workspace,
+    Interaction, InteractionKind, ModelInfo, PermissionPreset, PromptAttachment, Record,
+    RecordKind, Session, SessionKey, SessionStats, Workspace,
 };
 use agi_protocol::engine::{Capabilities, EngineId};
 use agi_protocol::usage::{
     CacheHit, ModelPair, ModelSelection, SessionUsage, Throughput, TokenUsage, UsageContext,
 };
-use agi_protocol::api::UsageDay;
 use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -38,7 +38,10 @@ const DEFAULT_MODELS: [(&str, &str); 6] = [
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-carbon", "Gemini 4 Carbon"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    ("gemini-pro-orchestrator-neon", "Gemini Pro Orchestrator Neon"),
+    (
+        "gemini-pro-orchestrator-neon",
+        "Gemini Pro Orchestrator Neon",
+    ),
     ("claude-opus-5-5", "Claude Opus 5.5"),
     ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
 ];
@@ -555,24 +558,11 @@ impl AntigravityEngine {
             };
             let now = now_ms();
             let seen = cache.seen_seq.get(session_id).copied().unwrap_or(0);
-            let previous = cache
-                .seen_body
-                .get(session_id)
-                .cloned()
-                .unwrap_or_default();
+            let previous = cache.seen_body.get(session_id).cloned().unwrap_or_default();
             let revised_at = cache.revised_at.get(session_id).copied().unwrap_or(0);
-            let plan = plan_publish(
-                &previous,
-                seen,
-                revised_at,
-                now,
-                &snapshot.records,
-                false,
-            );
+            let plan = plan_publish(&previous, seen, revised_at, now, &snapshot.records, false);
             cache.seen_seq.insert(session_id.to_string(), plan.seen);
-            cache
-                .seen_body
-                .insert(session_id.to_string(), plan.bodies);
+            cache.seen_body.insert(session_id.to_string(), plan.bodies);
             if plan.revised_at != revised_at {
                 cache
                     .revised_at
@@ -731,9 +721,7 @@ impl AntigravityEngine {
                 return Ok(());
             }
         }
-        self.cache()
-            .replaying
-            .insert(session.raw().to_string());
+        self.cache().replaying.insert(session.raw().to_string());
         let result = client
             .call(
                 "session/load",
@@ -871,9 +859,7 @@ impl AntigravityEngine {
         } else {
             attachments
                 .iter()
-                .map(|attachment| {
-                    format!("[{}: {}]", attachment.kind.as_str(), attachment.name)
-                })
+                .map(|attachment| format!("[{}: {}]", attachment.kind.as_str(), attachment.name))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -948,9 +934,7 @@ impl AntigravityEngine {
                     .and_then(Value::as_str)
                     .unwrap_or("end_turn")
                     .to_string();
-                let result_tokens = value
-                    .get("usage")
-                    .and_then(project::parse_turn_tokens);
+                let result_tokens = value.get("usage").and_then(project::parse_turn_tokens);
                 {
                     let mut cache = self.cache();
                     let tokens;
@@ -998,9 +982,7 @@ impl AntigravityEngine {
     }
 
     async fn on_request(&self, request: AgentRequest) {
-        if request.method == "session/request_permission"
-            || request.method.contains("permission")
-        {
+        if request.method == "session/request_permission" || request.method.contains("permission") {
             self.park_permission(request).await;
             return;
         }
@@ -1044,10 +1026,7 @@ impl AntigravityEngine {
             .pointer("/toolCall/rawInput")
             .or_else(|| request.params.pointer("/toolCall/args"))
             .map(|value| value.to_string());
-        let id = format!(
-            "antigravity:{session_id}:{}",
-            id_text(&request.id)
-        );
+        let id = format!("antigravity:{session_id}:{}", id_text(&request.id));
         {
             let mut cache = self.cache();
             cache.pending.insert(
@@ -1087,10 +1066,7 @@ impl AntigravityEngine {
             self.park_permission(request).await;
             return;
         }
-        let id = format!(
-            "antigravity:{session_id}:{}",
-            id_text(&request.id)
-        );
+        let id = format!("antigravity:{session_id}:{}", id_text(&request.id));
         let title = questions
             .first()
             .map(|question| question.text.clone())
@@ -1122,11 +1098,7 @@ impl AntigravityEngine {
         }));
     }
 
-    async fn resolve_pending_for_session(
-        &self,
-        session_id: &str,
-        client: Option<Arc<AcpClient>>,
-    ) {
+    async fn resolve_pending_for_session(&self, session_id: &str, client: Option<Arc<AcpClient>>) {
         let pending: Vec<(String, Pending)> = {
             let mut cache = self.cache();
             let ids: Vec<String> = cache
@@ -1495,10 +1467,7 @@ fn absorb_config(catalog: &mut CatalogState, value: &Value) -> Currents {
                             .or_else(|| item.get("id"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(id);
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
                         (id.to_string(), name.to_string())
                     }
                 };
@@ -1550,16 +1519,8 @@ fn absorb_config(catalog: &mut CatalogState, value: &Value) -> Currents {
     currents
 }
 
-fn apply_currents(
-    meta: &mut SessionMeta,
-    catalog: &CatalogState,
-    currents: &Currents,
-    now: i64,
-) {
-    let derived = currents
-        .composite_model
-        .as_deref()
-        .and_then(split_effort);
+fn apply_currents(meta: &mut SessionMeta, catalog: &CatalogState, currents: &Currents, now: i64) {
+    let derived = currents.composite_model.as_deref().and_then(split_effort);
     if let Some(model) = currents
         .model
         .clone()
@@ -1599,9 +1560,7 @@ fn model_infos(catalog: &CatalogState) -> Vec<ModelInfo> {
             .get(&def.id)
             .cloned()
             .unwrap_or_default();
-        if efforts.is_empty()
-            && catalog.available.is_empty()
-            && !catalog.thought_levels.is_empty()
+        if efforts.is_empty() && catalog.available.is_empty() && !catalog.thought_levels.is_empty()
         {
             efforts = catalog.thought_levels.clone();
         }
@@ -1658,7 +1617,8 @@ fn catalog_from_cli_output(text: &str) -> Option<CatalogState> {
             continue;
         };
         let rest: Vec<&str> = tokens.collect();
-        let first = first.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
+        let first =
+            first.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
         let lower = first.to_ascii_lowercase();
         if !(lower.starts_with("gemini")
             || lower.starts_with("claude")
@@ -1706,7 +1666,11 @@ fn catalog_from_cli_output(text: &str) -> Option<CatalogState> {
         }
     }
     if found && !catalog.models.is_empty() {
-        catalog.available = catalog.models.iter().map(|model| model.id.clone()).collect();
+        catalog.available = catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
         catalog.thought_levels = EFFORTS.iter().map(|effort| (*effort).to_string()).collect();
         catalog.current_model = catalog.models.first().map(|model| model.id.clone());
         Some(catalog)
@@ -1807,7 +1771,10 @@ fn is_write_tool(tool_name: &str) -> bool {
         "write",
         "patch",
     ];
-    if NAMES.iter().any(|name| lower == *name || lower.contains(name)) {
+    if NAMES
+        .iter()
+        .any(|name| lower == *name || lower.contains(name))
+    {
         return true;
     }
     lower.contains("write")
@@ -1975,9 +1942,7 @@ impl Engine for AntigravityEngine {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
-            Err(EngineError::upstream(format!(
-                "compact failed: {detail}"
-            )))
+            Err(EngineError::upstream(format!("compact failed: {detail}")))
         }
     }
 
@@ -2009,9 +1974,7 @@ impl Engine for AntigravityEngine {
                     if allow {
                         kind == "allow_once" || kind == "allow"
                     } else {
-                        kind == "reject_once"
-                            || kind.contains("reject")
-                            || kind.contains("deny")
+                        kind == "reject_once" || kind.contains("reject") || kind.contains("deny")
                     }
                 });
                 match chosen {
@@ -2053,7 +2016,8 @@ impl Engine for AntigravityEngine {
             (cache.catalog.clone(), meta.model.clone())
         };
         let explicit_effort = reasoning_effort.map(str::to_string);
-        let split = split_effort(model).map(|(base, effort)| (base.to_string(), effort.to_string()));
+        let split =
+            split_effort(model).map(|(base, effort)| (base.to_string(), effort.to_string()));
         let is_base = catalog.models.iter().any(|item| item.id == model)
             || (catalog.models.is_empty() && split.is_none());
         let is_composite = catalog.available.iter().any(|item| item == model);
@@ -2237,11 +2201,7 @@ impl Engine for AntigravityEngine {
     }
 
     async fn reconnect(&self) -> Result<(), EngineError> {
-        let old = self
-            .client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let old = self.client.lock().unwrap_or_else(|p| p.into_inner()).take();
         self.resolve_all_pending(old).await;
         {
             let mut cache = self.cache();
@@ -2274,13 +2234,8 @@ impl Engine for AntigravityEngine {
         _mode: PromptMode,
         operation_id: &str,
     ) -> Result<PromptAcceptance, EngineError> {
-        self.send_prompt(
-            session,
-            text,
-            attachments,
-            Some(operation_id.to_string()),
-        )
-        .await?;
+        self.send_prompt(session, text, attachments, Some(operation_id.to_string()))
+            .await?;
         Ok(PromptAcceptance {
             request_id: operation_id.to_string(),
         })
@@ -2342,13 +2297,8 @@ impl Engine for AntigravityEngine {
         settings: &FrozenPromptSettings,
     ) -> Result<PromptEngineTurnReceipt, EngineError> {
         self.apply_frozen_settings(session, settings).await?;
-        self.send_prompt(
-            session,
-            text,
-            attachments,
-            Some(operation_id.to_string()),
-        )
-        .await?;
+        self.send_prompt(session, text, attachments, Some(operation_id.to_string()))
+            .await?;
         self.prompt_engine_turn_receipt(session, operation_id)
             .await?
             .ok_or_else(|| EngineError::upstream("prompt was accepted without a receipt"))
@@ -2379,7 +2329,12 @@ impl Engine for AntigravityEngine {
         };
         let mut lines = Vec::new();
         for thought in &projected.thoughts {
-            let Thought { seq, time, turn, text } = thought;
+            let Thought {
+                seq,
+                time,
+                turn,
+                text,
+            } = thought;
             lines.push(ActivityEntry {
                 id: format!("antigravity:{}:thought:{}", session.raw(), seq),
                 seq: *seq,
@@ -2491,8 +2446,7 @@ impl Engine for AntigravityEngine {
             let ratio = usage.cache_read as f64 / billed as f64;
             Some(CacheHit {
                 ratio: Some(ratio),
-                display_percent: (ratio < 1.0)
-                    .then(|| format!("{:.1}%", ratio * 100.0)),
+                display_percent: (ratio < 1.0).then(|| format!("{:.1}%", ratio * 100.0)),
             })
         } else {
             None
@@ -2537,10 +2491,7 @@ impl Engine for AntigravityEngine {
         })
     }
 
-    async fn turn_usage(
-        &self,
-        session: &SessionKey,
-    ) -> Result<HashMap<u32, u64>, EngineError> {
+    async fn turn_usage(&self, session: &SessionKey) -> Result<HashMap<u32, u64>, EngineError> {
         let _ = self.stored(session).await?;
         self.ensure_loaded(session).await?;
         let cache = self.cache();
@@ -2701,8 +2652,7 @@ impl Engine for AntigravityEngine {
                 }),
             }
         }
-        let default_model = current_model
-            .or_else(|| models.first().map(|model| model.id.clone()));
+        let default_model = current_model.or_else(|| models.first().map(|model| model.id.clone()));
         let default = default_model.map(|model| ModelSelection {
             provider: provider_for(&model).to_string(),
             model,
@@ -2744,10 +2694,7 @@ impl Engine for AntigravityEngine {
         let cwd = cwd.unwrap_or(".");
         let client = self.client().await?;
         let result = client
-            .call(
-                "session/new",
-                json!({ "cwd": cwd, "mcpServers": [] }),
-            )
+            .call("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
             .await
             .map_err(EngineError::upstream)?;
         self.finish_create(&result, cwd).await
@@ -2831,10 +2778,7 @@ impl Engine for AntigravityEngine {
             if cwd.is_empty() {
                 continue;
             }
-            groups
-                .entry(cwd)
-                .or_default()
-                .push(session.key.to_string());
+            groups.entry(cwd).or_default().push(session.key.to_string());
         }
         let mut workspaces: Vec<_> = groups
             .into_iter()
@@ -2929,9 +2873,7 @@ impl AntigravityEngine {
         {
             let mut cache = self.cache();
             let Cache {
-                catalog,
-                sessions,
-                ..
+                catalog, sessions, ..
             } = &mut *cache;
             let currents = absorb_config(catalog, result);
             let entry = sessions
@@ -3261,10 +3203,7 @@ for line in sys.stdin:
         }
     }
 
-    fn drain_events(
-        rx: &mut broadcast::Receiver<EngineEvent>,
-        sink: &mut Vec<EngineEvent>,
-    ) {
+    fn drain_events(rx: &mut broadcast::Receiver<EngineEvent>, sink: &mut Vec<EngineEvent>) {
         loop {
             match rx.try_recv() {
                 Ok(event) => sink.push(event),
@@ -3370,7 +3309,10 @@ for line in sys.stdin:
             .iter()
             .find(|session| session.key == key)
             .expect("fresh session is listed");
-        assert_eq!(created.cwd.as_deref(), Some(workdir.to_string_lossy().as_ref()));
+        assert_eq!(
+            created.cwd.as_deref(),
+            Some(workdir.to_string_lossy().as_ref())
+        );
         assert_eq!(created.turns, 0);
         assert!(!created.running);
 
@@ -3390,13 +3332,19 @@ for line in sys.stdin:
         assert_eq!(opus.provider.as_deref(), Some("anthropic"));
         let catalog = engine.model_catalog().await.unwrap();
         assert!(catalog.providers.iter().any(|group| group.id == "google"));
-        assert!(catalog.providers.iter().any(|group| group.id == "anthropic"));
+        assert!(catalog
+            .providers
+            .iter()
+            .any(|group| group.id == "anthropic"));
         let default = catalog.default.expect("default route");
         assert_eq!(default.model, "gemini-4-neon");
         assert_eq!(default.reasoning_effort.as_deref(), Some("high"));
 
         let permissions = engine.permissions().await.unwrap();
-        let ids: Vec<&str> = permissions.iter().map(|preset| preset.id.as_str()).collect();
+        let ids: Vec<&str> = permissions
+            .iter()
+            .map(|preset| preset.id.as_str())
+            .collect();
         assert_eq!(ids, vec!["default", "accept-edits", "auto", "plan"]);
 
         let frozen = engine.read_frozen_settings(&key).await.unwrap();
@@ -3425,24 +3373,24 @@ for line in sys.stdin:
         assert_eq!(applied.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(applied.permission, "accept-edits");
 
-        engine
-            .set_model(&key, "gemini-4-neon-high")
-            .await
-            .unwrap();
+        engine.set_model(&key, "gemini-4-neon-high").await.unwrap();
         let calls = log_lines(&log_path);
         assert!(
-            calls.iter().any(|line| line.pointer("/recv/method") == Some(&json!("session/set_config_option"))
+            calls.iter().any(|line| line.pointer("/recv/method")
+                == Some(&json!("session/set_config_option"))
                 && line.pointer("/recv/params/configId") == Some(&json!("thought_level"))
                 && line.pointer("/recv/params/value") == Some(&json!("low"))),
             "set_model_with_effort should use config options"
         );
         assert!(
-            calls.iter().any(|line| line.pointer("/recv/method") == Some(&json!("session/set_mode"))
+            calls.iter().any(|line| line.pointer("/recv/method")
+                == Some(&json!("session/set_mode"))
                 && line.pointer("/recv/params/modeId") == Some(&json!("accept-edits"))),
             "set_permission should call session/set_mode"
         );
         assert!(
-            calls.iter().any(|line| line.pointer("/recv/method") == Some(&json!("session/set_model"))
+            calls.iter().any(|line| line.pointer("/recv/method")
+                == Some(&json!("session/set_model"))
                 && line.pointer("/recv/params/modelId") == Some(&json!("gemini-4-neon-high"))),
             "a composite model id should use session/set_model"
         );
@@ -3464,9 +3412,7 @@ for line in sys.stdin:
             cache
                 .sessions
                 .get(&session_sid)
-                .map(|entry| {
-                    entry.projector.turns() >= 1 && !cache.running.contains(&session_sid)
-                })
+                .map(|entry| entry.projector.turns() >= 1 && !cache.running.contains(&session_sid))
                 .unwrap_or(false)
         })
         .await;
@@ -3480,18 +3426,25 @@ for line in sys.stdin:
                 _ => None,
             })
             .collect();
-        assert!(records.iter().any(|record| record.kind == RecordKind::TurnStart));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::TurnStart));
         assert!(records.iter().any(|record| {
-            record.kind == RecordKind::UserMessage
-                && record.text.as_deref() == Some("hello")
+            record.kind == RecordKind::UserMessage && record.text.as_deref() == Some("hello")
         }));
         assert!(records.iter().any(|record| {
             record.kind == RecordKind::AssistantMessage
                 && record.text.as_deref() == Some("Hello world")
         }));
-        assert!(records.iter().any(|record| record.kind == RecordKind::ToolCall));
-        assert!(records.iter().any(|record| record.kind == RecordKind::ToolResult));
-        assert!(records.iter().any(|record| record.kind == RecordKind::TurnEnd));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::ToolCall));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::ToolResult));
+        assert!(records
+            .iter()
+            .any(|record| record.kind == RecordKind::TurnEnd));
         let calls = log_lines(&log_path);
         assert!(calls.iter().any(|line| {
             line.get("prompt_received").is_some()
@@ -3609,9 +3562,11 @@ for line in sys.stdin:
                     && line
                         .pointer("/prompt")
                         .and_then(Value::as_array)
-                        .map(|blocks| blocks.iter().any(|block| {
-                            block.get("text").and_then(Value::as_str) == Some("steer-first")
-                        }))
+                        .map(|blocks| {
+                            blocks.iter().any(|block| {
+                                block.get("text").and_then(Value::as_str) == Some("steer-first")
+                            })
+                        })
                         .unwrap_or(false)
             })
         })
@@ -3630,7 +3585,10 @@ for line in sys.stdin:
         let sessions = engine.sessions().await.unwrap();
         let session = sessions.iter().find(|session| session.key == key).unwrap();
         assert!(session.running, "the newer generation still owns the turn");
-        assert!(engine.compact(&key).await.is_err(), "compact refuses while running");
+        assert!(
+            engine.compact(&key).await.is_err(),
+            "compact refuses while running"
+        );
         engine.cancel(&key).await.unwrap();
         wait_until(|| !engine.cache().running.contains(&session_sid)).await;
         wait_until(|| {
@@ -3687,7 +3645,10 @@ for line in sys.stdin:
                 .and_then(|record| record.text.as_deref()),
             Some("replayed question")
         );
-        assert_eq!(engine.goal_plan(&fork).await.unwrap().plan.unwrap().steps[0].content, "Replay step");
+        assert_eq!(
+            engine.goal_plan(&fork).await.unwrap().plan.unwrap().steps[0].content,
+            "Replay step"
+        );
 
         // Rename and archive overlays.
         engine.rename(&key, "Renamed conversation").await.unwrap();
@@ -3739,7 +3700,10 @@ for line in sys.stdin:
             deliverable_path(&json!({"FilePath": "/tmp/d.rs"})),
             Some("/tmp/d.rs")
         );
-        assert_eq!(deliverable_path(&json!({"path": "notes/out.txt"})), Some("notes/out.txt"));
+        assert_eq!(
+            deliverable_path(&json!({"path": "notes/out.txt"})),
+            Some("notes/out.txt")
+        );
     }
 
     #[test]

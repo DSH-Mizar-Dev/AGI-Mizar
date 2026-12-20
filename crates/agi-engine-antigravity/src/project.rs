@@ -189,10 +189,7 @@ impl Projector {
                         output: None,
                     }),
                 });
-                let status = update
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let status = update.get("status").and_then(Value::as_str).unwrap_or("");
                 let output = tool_output(update);
                 let finished = status == "completed" || status == "failed" || status == "error";
                 if output.is_some() || finished {
@@ -221,10 +218,7 @@ impl Projector {
                 if self.resulted.iter().any(|seen| seen == &id) {
                     return;
                 }
-                let status = update
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let status = update.get("status").and_then(Value::as_str).unwrap_or("");
                 let output = tool_output(update);
                 let finished = status == "completed" || status == "failed" || status == "error";
                 if output.is_none() && !finished {
@@ -515,7 +509,10 @@ fn time_of(envelope: &Value) -> i64 {
 
 fn content_text(update: &Value) -> String {
     let content = update.get("content");
-    if let Some(text) = content.and_then(|content| content.get("text")).and_then(Value::as_str) {
+    if let Some(text) = content
+        .and_then(|content| content.get("text"))
+        .and_then(Value::as_str)
+    {
         return text.to_string();
     }
     if let Some(text) = content.and_then(Value::as_str) {
@@ -847,7 +844,9 @@ mod tests {
     fn streaming_chunks_grow_one_record_without_renumbering() {
         let mut projector = Projector::new();
         projector.apply_update(
-            &update(json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}})),
+            &update(
+                json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}),
+            ),
             1_000,
         );
         projector.apply_update(
@@ -855,7 +854,9 @@ mod tests {
             2_000,
         );
         projector.apply_update(
-            &update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"!"}})),
+            &update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"!"}}),
+            ),
             3_000,
         );
         let projected = projector.snapshot();
@@ -881,7 +882,9 @@ mod tests {
     fn same_seq_updates_are_throttled_to_the_interval() {
         let mut projector = Projector::new();
         projector.apply_update(
-            &update(json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}})),
+            &update(
+                json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}),
+            ),
             1_000,
         );
         projector.apply_update(
@@ -893,7 +896,9 @@ mod tests {
         assert_eq!(opened.emit.len(), 3);
 
         projector.apply_update(
-            &update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"!"}})),
+            &update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"!"}}),
+            ),
             1_100,
         );
         let grown = projector.snapshot();
@@ -902,7 +907,9 @@ mod tests {
         assert_eq!(revised.emit[0].text.as_deref(), Some("yo!"));
 
         projector.apply_update(
-            &update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"?"}})),
+            &update(
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"?"}}),
+            ),
             1_200,
         );
         let again = projector.snapshot();
@@ -961,7 +968,14 @@ mod tests {
             .find(|r| r.kind == RecordKind::ToolCall)
             .expect("tool call");
         assert_eq!(call.tool.as_ref().unwrap().name, "write_file");
-        assert!(call.tool.as_ref().unwrap().arguments.as_deref().unwrap().contains("a.txt"));
+        assert!(call
+            .tool
+            .as_ref()
+            .unwrap()
+            .arguments
+            .as_deref()
+            .unwrap()
+            .contains("a.txt"));
         let result = projected
             .records
             .iter()
@@ -1129,7 +1143,10 @@ mod tests {
         let after_first = projector.snapshot();
         let first_records = after_first.records.clone();
         assert_eq!(first_records.last().unwrap().kind, RecordKind::TurnEnd);
-        assert_eq!(first_records.last().unwrap().text.as_deref(), Some("end_turn"));
+        assert_eq!(
+            first_records.last().unwrap().text.as_deref(),
+            Some("end_turn")
+        );
 
         projector.apply_update(
             &update(json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"two"}})),
