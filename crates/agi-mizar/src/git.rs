@@ -11,7 +11,7 @@
 //! configuration, write the index, leave `index.lock` behind, read through an
 //! untracked symlink, fetch a missing object, or descend into a submodule.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -31,6 +31,18 @@ const UNTRACKED_FILE_MAX: u64 = 4 * 1024 * 1024;
 /// The most, across all untracked files, that one answer reads.
 const UNTRACKED_TOTAL_MAX: u64 = 32 * 1024 * 1024;
 
+/// The most file entries one detail answer carries.
+const DETAIL_ENTRY_LIMIT: usize = 200;
+
+/// The largest patch, in bytes, one file-diff answer carries.
+const DIFF_MAX_BYTES: usize = 256 * 1024;
+
+/// The largest patch, in lines, one file-diff answer carries.
+const DIFF_MAX_LINES: usize = 2000;
+
+/// How many leading bytes are checked for a NUL when deciding binary-ness.
+const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
 /// What the composer's Git pill draws.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GitSummary {
@@ -46,6 +58,112 @@ impl GitSummary {
             "files": self.files,
             "additions": self.additions,
             "deletions": self.deletions,
+        })
+    }
+}
+
+/// How one file differs from the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Copied,
+    Untracked,
+}
+
+impl GitFileStatus {
+    /// The lowercase wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Modified => "modified",
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+            Self::Renamed => "renamed",
+            Self::Copied => "copied",
+            Self::Untracked => "untracked",
+        }
+    }
+}
+
+/// One changed file in a [`GitDetail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: GitFileStatus,
+    pub additions: u64,
+    pub deletions: u64,
+    pub is_binary: bool,
+}
+
+impl GitFileEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "oldPath": self.old_path,
+            "status": self.status.as_str(),
+            "additions": self.additions,
+            "deletions": self.deletions,
+            "isBinary": self.is_binary,
+        })
+    }
+}
+
+/// The uncommitted-change detail for one workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDetail {
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub head: Option<String>,
+    pub files: u64,
+    pub additions: u64,
+    pub deletions: u64,
+    pub truncated: bool,
+    pub entries: Vec<GitFileEntry>,
+}
+
+impl GitDetail {
+    /// The wire shape: counts plus at most [`DETAIL_ENTRY_LIMIT`] entries.
+    pub fn to_json(&self) -> Value {
+        let entries: Vec<Value> = self.entries.iter().map(GitFileEntry::to_json).collect();
+        json!({
+            "branch": self.branch,
+            "detached": self.detached,
+            "head": self.head,
+            "files": self.files,
+            "additions": self.additions,
+            "deletions": self.deletions,
+            "truncated": self.truncated,
+            "entries": entries,
+        })
+    }
+}
+
+/// One file's patch and metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileDiff {
+    pub path: String,
+    pub status: GitFileStatus,
+    pub additions: u64,
+    pub deletions: u64,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub patch: String,
+}
+
+impl GitFileDiff {
+    /// The wire shape.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "path": self.path,
+            "status": self.status.as_str(),
+            "additions": self.additions,
+            "deletions": self.deletions,
+            "isBinary": self.is_binary,
+            "truncated": self.truncated,
+            "patch": self.patch,
         })
     }
 }
@@ -123,6 +241,370 @@ pub async fn summarize(cwd: &str) -> Result<Option<GitSummary>, String> {
         files: files + untracked_files,
         additions: additions + untracked_lines,
         deletions,
+    }))
+}
+
+/// The uncommitted-change detail for the repository that holds `cwd`.
+///
+/// Like [`summarize`], this is read-only and never echoes a host path; it adds
+/// per-file status, line counts, binary markers and branch metadata. `Ok(None)`
+/// means there is no repository (or no trustworthy directory) to ask about.
+pub async fn detail(cwd: &str) -> Result<Option<GitDetail>, String> {
+    let Some(dir) = trusted_dir(cwd).await else {
+        return Ok(None);
+    };
+    let Some(root) = discover(&dir).await? else {
+        return Ok(None);
+    };
+
+    let head_ran = run(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    let has_head = head_ran.success;
+    let base = if has_head {
+        "HEAD"
+    } else if head_ran.code == Some(1) {
+        EMPTY_TREE
+    } else {
+        return Err(failed("rev-parse HEAD", &root, &head_ran));
+    };
+
+    let (branch, detached) = if has_head {
+        let symbolic = run(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+        if symbolic.success {
+            let name = String::from_utf8_lossy(&symbolic.stdout).trim().to_string();
+            ((!name.is_empty()).then_some(name), false)
+        } else if symbolic.code == Some(1) {
+            (None, true)
+        } else {
+            return Err(failed("symbolic-ref", &root, &symbolic));
+        }
+    } else {
+        // Unborn: no commit exists, so there is no branch tip to name.
+        (None, false)
+    };
+
+    let head = if has_head {
+        let short = run(
+            &root,
+            &["rev-parse", "--short", "--verify", "--quiet", "HEAD"],
+        )
+        .await?;
+        if !short.success {
+            return Err(failed("rev-parse --short HEAD", &root, &short));
+        }
+        let text = String::from_utf8_lossy(&short.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+
+    let filters = filter_overrides(&root).await?;
+    let numstat = run_with(
+        &root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            base,
+        ],
+        &filters,
+    )
+    .await?;
+    if !numstat.success {
+        return Err(failed("diff", &root, &numstat));
+    }
+    let name_status = run_with(
+        &root,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            base,
+        ],
+        &filters,
+    )
+    .await?;
+    if !name_status.success {
+        return Err(failed("diff", &root, &name_status));
+    }
+
+    let tracked = parse_numstat_entries(&numstat.stdout);
+    let statuses = parse_name_status(&name_status.stdout);
+    let mut entries: Vec<GitFileEntry> = Vec::with_capacity(tracked.len());
+    for entry in tracked {
+        let (status, old_path) = match statuses.get(&entry.path) {
+            Some((status, old_path)) => (*status, old_path.clone()),
+            None => (GitFileStatus::Modified, entry.old_path.clone()),
+        };
+        entries.push(GitFileEntry {
+            path: entry.path,
+            old_path,
+            status,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            is_binary: entry.is_binary,
+        });
+    }
+
+    let others = run(&root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    if !others.success {
+        return Err(failed("ls-files", &root, &others));
+    }
+    let untracked: Vec<PathBuf> = split_nul(&others.stdout).map(path_from_bytes).collect();
+    let untracked_entries: Vec<GitFileEntry> = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || detail_untracked(&root, &untracked))
+            .await
+            .map_err(|error| format!("the git detail task failed: {error}"))?
+    };
+    entries.extend(untracked_entries);
+
+    let files = entries.len() as u64;
+    let additions = entries.iter().map(|entry| entry.additions).sum::<u64>();
+    let deletions = entries.iter().map(|entry| entry.deletions).sum::<u64>();
+
+    entries.sort_by(|a, b| {
+        let a_changed = a.additions + a.deletions;
+        let b_changed = b.additions + b.deletions;
+        b_changed
+            .cmp(&a_changed)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let truncated = entries.len() > DETAIL_ENTRY_LIMIT;
+    entries.truncate(DETAIL_ENTRY_LIMIT);
+
+    Ok(Some(GitDetail {
+        branch,
+        detached,
+        head,
+        files,
+        additions,
+        deletions,
+        truncated,
+        entries,
+    }))
+}
+
+/// Whether `rel_path` is a safe repo-relative file path to ask Git about.
+///
+/// It must be a plain slash-separated path below the repository root: no NUL or
+/// control line breaks, no backslashes, no leading `/` or `~`, no drive-like
+/// prefix, and no empty, `.` or `..` segment.
+pub fn validate_relative_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.len() > 4096 {
+        return false;
+    }
+    if rel_path
+        .bytes()
+        .any(|byte| matches!(byte, b'\0' | b'\r' | b'\n' | b'\\'))
+    {
+        return false;
+    }
+    if rel_path.starts_with('/') || rel_path.starts_with('~') {
+        return false;
+    }
+    if rel_path
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .contains(':')
+    {
+        return false;
+    }
+    for segment in rel_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// The unified diff for one tracked or untracked file below `cwd`.
+///
+/// `Ok(None)` means the path is not a changed tracked file, not an untracked
+/// file, or is an untracked path this host refuses to read through.
+pub async fn file_diff(cwd: &str, rel_path: &str) -> Result<Option<GitFileDiff>, String> {
+    if !validate_relative_path(rel_path) {
+        return Ok(None);
+    }
+    let Some(dir) = trusted_dir(cwd).await else {
+        return Ok(None);
+    };
+    let Some(root) = discover(&dir).await? else {
+        return Ok(None);
+    };
+
+    let head = run(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    let base = if head.success {
+        "HEAD"
+    } else if head.code == Some(1) {
+        EMPTY_TREE
+    } else {
+        return Err(failed("rev-parse HEAD", &root, &head));
+    };
+    let filters = filter_overrides(&root).await?;
+
+    let numstat = run_with(
+        &root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            base,
+            "--",
+            rel_path,
+        ],
+        &filters,
+    )
+    .await?;
+    if !numstat.success {
+        return Err(failed("diff", &root, &numstat));
+    }
+    let tracked = parse_numstat_entries(&numstat.stdout);
+    if let Some(entry) = tracked
+        .iter()
+        .find(|entry| entry.path == rel_path)
+        .or_else(|| tracked.first())
+    {
+        let name_status = run_with(
+            &root,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "-M",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+                base,
+                "--",
+                rel_path,
+            ],
+            &filters,
+        )
+        .await?;
+        if !name_status.success {
+            return Err(failed("diff", &root, &name_status));
+        }
+        let statuses = parse_name_status(&name_status.stdout);
+        let status = statuses
+            .get(&entry.path)
+            .map(|(status, _)| *status)
+            .unwrap_or(GitFileStatus::Modified);
+        if entry.is_binary {
+            return Ok(Some(GitFileDiff {
+                path: entry.path.clone(),
+                status,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                is_binary: true,
+                truncated: false,
+                patch: String::new(),
+            }));
+        }
+        let patch_ran = run_with(
+            &root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+                "-U3",
+                base,
+                "--",
+                rel_path,
+            ],
+            &filters,
+        )
+        .await?;
+        if !patch_ran.success {
+            return Err(failed("diff", &root, &patch_ran));
+        }
+        let (patch, truncated) = cap_patch(&patch_ran.stdout);
+        return Ok(Some(GitFileDiff {
+            path: entry.path.clone(),
+            status,
+            additions: entry.additions,
+            deletions: entry.deletions,
+            is_binary: false,
+            truncated,
+            patch,
+        }));
+    }
+
+    // Not a tracked change: an untracked file may still be diffed from its
+    // contents, if `ls-files` names exactly this path.
+    let listed = run(
+        &root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            rel_path,
+        ],
+    )
+    .await?;
+    if !listed.success {
+        return Err(failed("ls-files", &root, &listed));
+    }
+    if !split_nul(&listed.stdout).any(|field| field == rel_path.as_bytes()) {
+        return Ok(None);
+    }
+
+    let root_for_read = root.clone();
+    let rel_owned = rel_path.to_string();
+    let content = tokio::task::spawn_blocking(move || {
+        read_untracked_bytes(&root_for_read, &rel_owned)
+    })
+    .await
+    .map_err(|error| format!("the git diff task failed: {error}"))?;
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    if content.bytes.iter().take(BINARY_PROBE_BYTES).any(|b| *b == 0) {
+        return Ok(Some(GitFileDiff {
+            path: rel_path.to_string(),
+            status: GitFileStatus::Untracked,
+            additions: 0,
+            deletions: 0,
+            is_binary: true,
+            truncated: false,
+            patch: String::new(),
+        }));
+    }
+    let (patch, additions, truncated) =
+        synthesize_untracked_diff(rel_path, &content.bytes, content.read_truncated);
+    Ok(Some(GitFileDiff {
+        path: rel_path.to_string(),
+        status: GitFileStatus::Untracked,
+        additions,
+        deletions: 0,
+        is_binary: false,
+        truncated,
+        patch,
     }))
 }
 
@@ -419,6 +901,289 @@ fn parse_numstat(bytes: &[u8]) -> (u64, u64, u64) {
         }
     }
     (files, additions, deletions)
+}
+
+/// One parsed `--numstat -z` entry.
+struct NumstatEntry {
+    path: String,
+    old_path: Option<String>,
+    additions: u64,
+    deletions: u64,
+    is_binary: bool,
+}
+
+/// Parse `git diff --numstat -z -M` entries.
+///
+/// A normal entry is `adds TAB dels TAB path NUL`; a rename or copy is
+/// `adds TAB dels TAB NUL old NUL new NUL`. Binary files write `-` for both
+/// counts.
+fn parse_numstat_entries(bytes: &[u8]) -> Vec<NumstatEntry> {
+    let mut entries = Vec::new();
+    let mut fields = split_nul(bytes);
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, |byte| *byte == b'\t');
+        let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let is_binary = adds == b"-" && dels == b"-";
+        let additions = if is_binary { 0 } else { number(adds) };
+        let deletions = if is_binary { 0 } else { number(dels) };
+        if path.is_empty() {
+            // Rename/copy: old and new paths follow as their own fields.
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            entries.push(NumstatEntry {
+                path: String::from_utf8_lossy(new).into_owned(),
+                old_path: Some(String::from_utf8_lossy(old).into_owned()),
+                additions,
+                deletions,
+                is_binary,
+            });
+        } else {
+            entries.push(NumstatEntry {
+                path: String::from_utf8_lossy(path).into_owned(),
+                old_path: None,
+                additions,
+                deletions,
+                is_binary,
+            });
+        }
+    }
+    entries
+}
+
+/// Parse `git diff --name-status -z -M` into a map keyed by new path.
+///
+/// A normal entry is `status NUL path NUL`; rename/copy entries are
+/// `R... NUL old NUL new NUL` or `C... NUL old NUL new NUL`.
+fn parse_name_status(bytes: &[u8]) -> HashMap<String, (GitFileStatus, Option<String>)> {
+    let mut map = HashMap::new();
+    let mut fields = split_nul(bytes);
+    while let Some(field) = fields.next() {
+        let status = match field.first().copied() {
+            Some(b'M') => GitFileStatus::Modified,
+            Some(b'A') => GitFileStatus::Added,
+            Some(b'D') => GitFileStatus::Deleted,
+            Some(b'R') => GitFileStatus::Renamed,
+            Some(b'C') => GitFileStatus::Copied,
+            _ => GitFileStatus::Modified,
+        };
+        if matches!(status, GitFileStatus::Renamed | GitFileStatus::Copied) {
+            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            map.insert(
+                String::from_utf8_lossy(new).into_owned(),
+                (status, Some(String::from_utf8_lossy(old).into_owned())),
+            );
+        } else {
+            let Some(path) = fields.next() else {
+                continue;
+            };
+            map.insert(
+                String::from_utf8_lossy(path).into_owned(),
+                (status, None),
+            );
+        }
+    }
+    map
+}
+
+/// Untracked files as detail entries, read off the runtime's threads.
+fn detail_untracked(root: &Path, paths: &[PathBuf]) -> Vec<GitFileEntry> {
+    let mut entries = Vec::with_capacity(paths.len());
+    for relative in paths {
+        let full = root.join(relative);
+        let (lines, is_binary) = match std::fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                let length = metadata.len();
+                if length > UNTRACKED_FILE_MAX {
+                    (0, false)
+                } else {
+                    untracked_lines(&full, length)
+                }
+            }
+            _ => (0, false),
+        };
+        entries.push(GitFileEntry {
+            path: relative.to_string_lossy().into_owned(),
+            old_path: None,
+            status: GitFileStatus::Untracked,
+            additions: lines,
+            deletions: 0,
+            is_binary,
+        });
+    }
+    entries
+}
+
+/// Count a bounded untracked text file's lines.
+///
+/// A NUL byte in the first 8 KiB marks the file binary; its lines are zero.
+fn untracked_lines(path: &Path, length: u64) -> (u64, bool) {
+    use std::io::Read;
+
+    let Ok(file) = std::fs::File::open(path) else {
+        return (0, false);
+    };
+    let mut reader = file.take(length);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut lines = 0u64;
+    let mut last = 0u8;
+    let mut seen = false;
+    let mut read_total = 0u64;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => return (0, false),
+        };
+        let chunk = &buffer[..read];
+        if read_total < BINARY_PROBE_BYTES as u64 {
+            let probe = std::cmp::min(
+                read,
+                BINARY_PROBE_BYTES.saturating_sub(read_total as usize),
+            );
+            if chunk[..probe].contains(&0) {
+                return (0, true);
+            }
+        }
+        read_total += read as u64;
+        seen = true;
+        last = chunk[read - 1];
+        lines += chunk.iter().filter(|byte| **byte == b'\n').count() as u64;
+    }
+    if seen && last != b'\n' {
+        lines += 1;
+    }
+    (lines, false)
+}
+
+/// Bytes read from one untracked file, bounded for patch synthesis.
+struct UntrackedBytes {
+    bytes: Vec<u8>,
+    read_truncated: bool,
+}
+
+/// Read an untracked file without following any symlinked path component.
+fn read_untracked_bytes(root: &Path, rel_path: &str) -> Option<UntrackedBytes> {
+    use std::io::Read;
+
+    let mut current = root.to_path_buf();
+    let mut segments = rel_path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        current.push(segment);
+        let metadata = std::fs::symlink_metadata(&current).ok()?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return None;
+        }
+        if segments.peek().is_some() {
+            if !file_type.is_dir() {
+                return None;
+            }
+        } else if !file_type.is_file() {
+            return None;
+        }
+    }
+    let file = std::fs::File::open(&current).ok()?;
+    let mut bytes = Vec::new();
+    file.take(DIFF_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let read_truncated = bytes.len() > DIFF_MAX_BYTES;
+    Some(UntrackedBytes {
+        bytes,
+        read_truncated,
+    })
+}
+
+/// Cap a tracked patch at the byte and line limits.
+fn cap_patch(bytes: &[u8]) -> (String, bool) {
+    let mut truncated = false;
+    let mut end = bytes.len();
+    if end > DIFF_MAX_BYTES {
+        truncated = true;
+        end = DIFF_MAX_BYTES;
+        if let Some(last_newline) = bytes[..end].iter().rposition(|byte| *byte == b'\n') {
+            end = last_newline + 1;
+        }
+    }
+    let total_newlines = bytes[..end]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count();
+    if total_newlines > DIFF_MAX_LINES {
+        let mut seen = 0usize;
+        for (index, byte) in bytes[..end].iter().enumerate() {
+            if *byte == b'\n' {
+                seen += 1;
+                if seen == DIFF_MAX_LINES {
+                    end = index + 1;
+                    break;
+                }
+            }
+        }
+        truncated = true;
+    }
+    if end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+        let valid = std::str::from_utf8(&bytes[..end])
+            .err()
+            .map(|error| error.valid_up_to())
+            .unwrap_or(0);
+        if valid < end {
+            truncated = true;
+            end = valid;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    (text, truncated)
+}
+
+/// Synthesize a standard unified diff for an untracked text file.
+fn synthesize_untracked_diff(
+    path: &str,
+    bytes: &[u8],
+    read_truncated: bool,
+) -> (String, u64, bool) {
+    let mut lines: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\n' {
+            lines.push(&bytes[start..index]);
+            start = index + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&bytes[start..]);
+    }
+    let total_lines = lines.len() as u64;
+    let mut truncated = read_truncated || total_lines > DIFF_MAX_LINES as u64;
+
+    let header_reserve = 2 * path.len() + 128;
+    let body_budget = DIFF_MAX_BYTES.saturating_sub(header_reserve);
+    let mut body = Vec::new();
+    let mut shown = 0usize;
+    for line in lines.iter().take(DIFF_MAX_LINES) {
+        let needed = 1 + line.len() + 1;
+        if body.len() + needed > body_budget {
+            truncated = true;
+            break;
+        }
+        body.push(b'+');
+        body.extend_from_slice(line);
+        body.push(b'\n');
+        shown += 1;
+    }
+
+    let header = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{shown} @@\n"
+    );
+    let mut patch = header.into_bytes();
+    patch.extend_from_slice(&body);
+    (String::from_utf8_lossy(&patch).into_owned(), total_lines, truncated)
 }
 
 /// A count field; binary files are written as `-` and count only as a file.

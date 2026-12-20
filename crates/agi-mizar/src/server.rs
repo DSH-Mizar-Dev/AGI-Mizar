@@ -1874,6 +1874,7 @@ impl MizarServer {
                 // every engine's sessions have a working directory, so this bit
                 // is unconditional too.
                 capabilities.push("workspace.git.v1");
+                capabilities.push("workspace.gitDetail.v1");
                 // The composer can have this machine's model service rewrite a
                 // draft before it is sent. The method exists on every engine,
                 // but only one whose product owns a model service can answer it
@@ -2612,6 +2613,98 @@ impl MizarServer {
                         json!({
                             "sessionId": key.to_string(),
                             "git": git.map(crate::git::GitSummary::to_json),
+                        }),
+                    ),
+                    Err(error) => ServerFrame::error(Some(id), ErrorCode::RemoteError, error),
+                }
+            }
+
+            // The same session-scoped Git read as `session.workspaceGit`, with
+            // per-file detail. Still read-only and never handed a path from the
+            // frame.
+            "session.workspaceGitDetail" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.workspaceGitDetail needs a sessionId",
+                    );
+                };
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::RemoteError,
+                        format!("no engine for {}", key.engine),
+                    );
+                };
+                let answer = match engine.session_cwd(&key).await {
+                    Ok(cwd) => crate::git::detail(&cwd).await,
+                    Err(error) => {
+                        tracing::debug!(
+                            "mizar: session.workspaceGitDetail has no cwd for {key} — {error}"
+                        );
+                        Ok(None)
+                    }
+                };
+                match answer {
+                    Ok(detail) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "sessionId": key.to_string(),
+                            "detail": detail.map(|detail| detail.to_json()),
+                        }),
+                    ),
+                    Err(error) => ServerFrame::error(Some(id), ErrorCode::RemoteError, error),
+                }
+            }
+
+            // One file's unified diff inside this session's repository. The
+            // relative path is validated before Git is asked anything; the
+            // repository root still comes from the session's own cwd.
+            "session.workspaceGitDiff" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.workspaceGitDiff needs a sessionId",
+                    );
+                };
+                let Some(path) = frame.payload.get("path").and_then(Value::as_str) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.workspaceGitDiff needs a path",
+                    );
+                };
+                if !crate::git::validate_relative_path(path) {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.workspaceGitDiff needs a relative path",
+                    );
+                }
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::RemoteError,
+                        format!("no engine for {}", key.engine),
+                    );
+                };
+                let answer = match engine.session_cwd(&key).await {
+                    Ok(cwd) => crate::git::file_diff(&cwd, path).await,
+                    Err(error) => {
+                        tracing::debug!(
+                            "mizar: session.workspaceGitDiff has no cwd for {key} — {error}"
+                        );
+                        Ok(None)
+                    }
+                };
+                match answer {
+                    Ok(diff) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "sessionId": key.to_string(),
+                            "diff": diff.map(|diff| diff.to_json()),
                         }),
                     ),
                     Err(error) => ServerFrame::error(Some(id), ErrorCode::RemoteError, error),
