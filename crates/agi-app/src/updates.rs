@@ -26,10 +26,10 @@ use tauri_plugin_updater::{Error, Update, UpdaterExt};
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// The fallback's source: the newest published release, as the API describes it.
-const RELEASES_API: &str = "https://api.github.com/repos/ShirazuNagisa/AGI-Mizar/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/DSH-Mizar-Dev/AGI-Mizar/releases/latest";
 
 /// Where a release page lives; the tag is the version with a `v` in front.
-const RELEASES_URL: &str = "https://github.com/ShirazuNagisa/AGI-Mizar/releases/tag/v";
+const RELEASES_URL: &str = "https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/tag/v";
 
 /// A fallback request that has not answered by now will not answer usefully.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -468,23 +468,23 @@ mod tests {
     fn release_pages_are_v_tags() {
         assert_eq!(
             release_page("0.1.3"),
-            "https://github.com/ShirazuNagisa/AGI-Mizar/releases/tag/v0.1.3"
+            "https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/tag/v0.1.3"
         );
     }
 
     #[test]
     fn release_json_parses() {
         let body = r#"{
-            "url": "https://api.github.com/repos/ShirazuNagisa/AGI-Mizar/releases/1",
+            "url": "https://api.github.com/repos/DSH-Mizar-Dev/AGI-Mizar/releases/1",
             "tag_name": "v0.1.4",
-            "html_url": "https://github.com/ShirazuNagisa/AGI-Mizar/releases/tag/v0.1.4",
+            "html_url": "https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/tag/v0.1.4",
             "draft": false
         }"#;
         let release = parse_release(body).expect("a published release");
         assert_eq!(release.tag_name, "v0.1.4");
         assert_eq!(
             release.html_url.as_deref(),
-            Some("https://github.com/ShirazuNagisa/AGI-Mizar/releases/tag/v0.1.4")
+            Some("https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/tag/v0.1.4")
         );
         assert_eq!(
             parse_version(&release.tag_name),

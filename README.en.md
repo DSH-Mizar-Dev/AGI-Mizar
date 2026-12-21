@@ -16,7 +16,7 @@ DSH, Claude Code and Codex all work on this one machine; the sessions, approvals
   <img alt="macOS 12 or later" src="https://img.shields.io/badge/macOS-12%2B-4D6BFE?style=flat-square&logo=apple&logoColor=white&labelColor=1C2033">
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%2F11-4D6BFE?style=flat-square&labelColor=1C2033">
   <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0-4D6BFE?style=flat-square&labelColor=1C2033"></a>
-  <a href="https://github.com/ShirazuNagisa/AGI-Mizar/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/ShirazuNagisa/AGI-Mizar?style=flat-square&logo=github&label=Star&color=4D6BFE&labelColor=1C2033"></a>
+  <a href="https://github.com/DSH-Mizar-Dev/AGI-Mizar/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/DSH-Mizar-Dev/AGI-Mizar?style=flat-square&logo=github&label=Star&color=4D6BFE&labelColor=1C2033"></a>
 </p>
 
 [Before you start](#start) · [Three steps](#pair) · [What it does](#features) · [Connections](#connect) · [Tray and background](#tray) · [Privacy](#privacy) · [Development](#dev) · [License](#license)
@@ -48,7 +48,7 @@ DSH, Claude Code and Codex all work on this one machine; the sessions, approvals
 
 **The computer works, the phone watches.** The desktop app is the host; the phone is the remote.
 
-- **Computer**: macOS 12 or Windows 10/11. The universal macOS build (Apple silicon and Intel) and the Windows installer are on [Releases](https://github.com/ShirazuNagisa/AGI-Mizar/releases).
+- **Computer**: macOS 12 or Windows 10/11. The universal macOS build (Apple silicon and Intel) and the Windows installer are on [Releases](https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases).
 - **Phone**: iPhone / iPad on iOS 26 or later, Android 8.0 or later. The app is not in any store — it ships through beta distribution.
 - **Engines**: install the ones you use. DSH needs the `dsh-mizar` plugin; Claude Code and Codex need their CLIs already on the machine. With none of them the window still opens, just with no sessions in it.
 
@@ -95,7 +95,7 @@ flowchart LR
 
 **The desktop app opens no inbound port.** Every connection goes outward: the DSH plugin dials loopback, the relay is an outbound WebSocket. Nothing on the computer needs to be exposed.
 
-**The relay can be self-hosted.** Under Settings → Server, pick a custom server and enter its address and access code; [DSH-Mizar-Relay](https://github.com/ShirazuNagisa/DSH-Mizar-Relay) is the same server. Self-hosted mode needs no account — the phone instead picks a computer from the server's list and types the code that computer shows.
+**The relay can be self-hosted.** Under Settings → Server, pick a custom server and enter its address and access code; [DSH-Mizar-Relay](https://github.com/DSH-Mizar-Dev/DSH-Mizar-Relay) is the same server. Self-hosted mode needs no account — the phone instead picks a computer from the server's list and types the code that computer shows.
 
 <a id="tray"></a>
 
@@ -123,10 +123,10 @@ flowchart LR
 | | |
 |---|---|
 | This repository | The desktop app: kernel, three engine adapters, phone-side server, Tauri shell |
-| [DSH-Mizar](https://github.com/ShirazuNagisa/DSH-Mizar) | The DSH plugin that attaches a DSH process here |
-| [DSH-Mizar-iOS](https://github.com/ShirazuNagisa/DSH-Mizar-iOS) | The iPhone / iPad app |
-| [DSH-Mizar-Relay](https://github.com/ShirazuNagisa/DSH-Mizar-Relay) | The relay server, or your own |
-| [Mizarllm](https://github.com/ShirazuNagisa/Mizarllm) | The judge model that decides whether a turn finished (optional) |
+| [DSH-Mizar](https://github.com/DSH-Mizar-Dev/DSH-Mizar) | The DSH plugin that attaches a DSH process here |
+| [DSH-Mizar-iOS](https://github.com/DSH-Mizar-Dev/DSH-Mizar-iOS) | The iPhone / iPad app |
+| [DSH-Mizar-Relay](https://github.com/DSH-Mizar-Dev/DSH-Mizar-Relay) | The relay server, or your own |
+| [Mizarllm](https://github.com/DSH-Mizar-Dev/Mizarllm) | The judge model that decides whether a turn finished (optional) |
 
 <a id="dev"></a>
 

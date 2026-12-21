@@ -61,7 +61,7 @@ test('assembles a manifest whose GitHub URLs use the normalised asset names', (t
   assert.ok(!Number.isNaN(Date.parse(manifest.pub_date)), manifest.pub_date);
   assert.deepEqual(Object.keys(manifest.platforms), ['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64']);
 
-  const base = 'https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/';
+  const base = 'https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/download/v0.1.3/';
   assert.equal(manifest.platforms['darwin-aarch64'].url, `${base}AGI.Mizar.app.tar.gz`);
   assert.equal(manifest.platforms['darwin-x86_64'].url, `${base}AGI.Mizar.app.tar.gz`);
   assert.equal(manifest.platforms['windows-x86_64'].url, `${base}AGI.Mizar_0.1.3_x64-setup.exe`);
@@ -112,9 +112,9 @@ test('resolves each URL from the release asset list via a glob match', (t) => {
   // The names on disk keep the spaces; the release API reports the dots.
   writeSignature(dir, 'updater-macos/AGI Mizar.app.tar.gz.sig');
   writeSignature(dir, 'updater-windows/AGI Mizar_0.1.3_x64-setup.exe.sig');
-  const macAsset = 'https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar.app.tar.gz';
+  const macAsset = 'https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar.app.tar.gz';
   const winAsset =
-    'https://github.com/ShirazuNagisa/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar_0.1.3_x64-setup.exe';
+    'https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/download/v0.1.3/AGI.Mizar_0.1.3_x64-setup.exe';
   // The release is a draft when the merge job runs, and a draft cannot be
   // fetched by tag: CI dumps the release list and the tool picks the entry by
   // tag_name. Put a newer release first to prove the selection is by tag.

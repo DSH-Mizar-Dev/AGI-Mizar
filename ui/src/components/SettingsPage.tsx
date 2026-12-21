@@ -1306,7 +1306,7 @@ function AboutSection({ version, kernel }: { version: string; kernel: Kernel }) 
           kernel={kernel}
           label="查看源代码"
           value="GitHub ↗"
-          url="https://github.com/ShirazuNagisa/AGI-Mizar"
+          url="https://github.com/DSH-Mizar-Dev/AGI-Mizar"
         />
         <AboutLink
           kernel={kernel}

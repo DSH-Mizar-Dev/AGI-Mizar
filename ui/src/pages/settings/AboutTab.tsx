@@ -27,7 +27,7 @@ import {
   type UpdateStatus,
 } from '@/shell'
 
-const SOURCE_URL = 'https://github.com/ShirazuNagisa/AGI-Mizar'
+const SOURCE_URL = 'https://github.com/DSH-Mizar-Dev/AGI-Mizar'
 const DOCS_URL = 'https://dsh-mizar.shirazu-nagisa.com/docs/'
 
 /**

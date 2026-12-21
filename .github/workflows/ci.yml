@@ -24,7 +24,7 @@ jobs:
       - name: Check out the shared state-frame fixture
         uses: actions/checkout@v4
         with:
-          repository: ShirazuNagisa/DSH-Mizar-iOS
+          repository: DSH-Mizar-Dev/DSH-Mizar-iOS
           ref: 25ff7da564e19d981e5e7af77f75c96b559da9dc
           path: .ci-shared/iOS
           sparse-checkout: protocol/fixtures/state-frames.json
@@ -62,7 +62,7 @@ jobs:
       - name: Check out the shared state-frame fixture
         uses: actions/checkout@v4
         with:
-          repository: ShirazuNagisa/DSH-Mizar-iOS
+          repository: DSH-Mizar-Dev/DSH-Mizar-iOS
           ref: 25ff7da564e19d981e5e7af77f75c96b559da9dc
           path: .ci-shared/iOS
           sparse-checkout: protocol/fixtures/state-frames.json

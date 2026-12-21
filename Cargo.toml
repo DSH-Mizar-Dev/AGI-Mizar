@@ -34,7 +34,7 @@ edition = "2021"
 # plugin would require Rust 1.94+.
 rust-version = "1.90"
 license = "GPL-3.0-only"
-repository = "https://github.com/ShirazuNagisa/AGI-Mizar"
+repository = "https://github.com/DSH-Mizar-Dev/AGI-Mizar"
 
 [workspace.dependencies]
 agi-protocol = { path = "crates/agi-protocol" }

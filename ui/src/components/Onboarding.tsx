@@ -69,7 +69,7 @@ const SELF_HOSTED_HIDDEN: readonly StepId[] = ['login', 'sharing']
 
 /** The phone app's current distribution channels; the guide links to both. */
 const MOBILE_APP_TESTFLIGHT = 'https://testflight.apple.com/join/MyaqdT1z'
-const MOBILE_APP_ANDROID = 'https://github.com/ShirazuNagisa/DSH-Mizar-Android/releases'
+const MOBILE_APP_ANDROID = 'https://github.com/DSH-Mizar-Dev/DSH-Mizar-Android/releases'
 
 interface OnboardingProps {
   kernel: Kernel

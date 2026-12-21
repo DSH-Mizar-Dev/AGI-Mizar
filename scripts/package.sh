@@ -291,7 +291,7 @@ if [[ "$UPDATER_ARTIFACTS" == true ]]; then
     node scripts/updater-json.mjs \
       --version "$VERSION" \
       --tag "v$VERSION" \
-      --repo "${RELEASE_REPO:-ShirazuNagisa/AGI-Mizar}" \
+      --repo "${RELEASE_REPO:-DSH-Mizar-Dev/AGI-Mizar}" \
       --out "$LATEST_JSON" \
       --platform "darwin-aarch64=$SIG_FILE" \
       --platform "darwin-x86_64=$SIG_FILE"

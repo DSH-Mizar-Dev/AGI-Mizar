@@ -37,7 +37,7 @@
 //
 //   --version X.Y.Z          required; a leading `v` is accepted and stripped
 //   --tag vX.Y.Z             release tag; defaults to v<version>
-//   --repo owner/name        GitHub repository; defaults to ShirazuNagisa/AGI-Mizar
+//   --repo owner/name        GitHub repository; defaults to DSH-Mizar-Dev/AGI-Mizar
 //   --notes TEXT             release notes; defaults to the release body from
 //                            --release-json, else "See the commits in this tag."
 //   --pub-date RFC3339       defaults to now (UTC)
@@ -107,7 +107,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const PLATFORM_KEYS = ['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64', 'linux-x86_64'];
-const DEFAULT_REPO = 'ShirazuNagisa/AGI-Mizar';
+const DEFAULT_REPO = 'DSH-Mizar-Dev/AGI-Mizar';
 const DEFAULT_NOTES = 'See the commits in this tag.';
 // SemVer 2.0.0, with or without the leading `v` the updater also accepts.
 const SEMVER = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;

@@ -30,7 +30,7 @@ use tokio::sync::broadcast;
 ///
 /// `releases/latest/download/<asset>` is a CDN redirect: no API call, no token,
 /// no hourly quota. One file, and the version is in it.
-const DEFAULT_RELEASE: &str = "https://github.com/ShirazuNagisa/Mizarllm";
+const DEFAULT_RELEASE: &str = "https://github.com/DSH-Mizar-Dev/Mizarllm";
 
 /// The hub that carries the same bytes, because the release CDN is ~10 KB/s
 /// from mainland China and this one measured ~13 MiB/s from the same machine.

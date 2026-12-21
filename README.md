@@ -16,7 +16,7 @@ DSH、Claude Code、Codex 都在这一台机器上干活；会话、审批和进
   <img alt="macOS 12 及以上" src="https://img.shields.io/badge/macOS-12%2B-4D6BFE?style=flat-square&logo=apple&logoColor=white&labelColor=1C2033">
   <img alt="Windows 10 与 11" src="https://img.shields.io/badge/Windows-10%2F11-4D6BFE?style=flat-square&labelColor=1C2033">
   <a href="LICENSE"><img alt="许可证 GPL-3.0" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--3.0-4D6BFE?style=flat-square&labelColor=1C2033"></a>
-  <a href="https://github.com/ShirazuNagisa/AGI-Mizar/stargazers"><img alt="GitHub Star 数" src="https://img.shields.io/github/stars/ShirazuNagisa/AGI-Mizar?style=flat-square&logo=github&label=Star&color=4D6BFE&labelColor=1C2033"></a>
+  <a href="https://github.com/DSH-Mizar-Dev/AGI-Mizar/stargazers"><img alt="GitHub Star 数" src="https://img.shields.io/github/stars/DSH-Mizar-Dev/AGI-Mizar?style=flat-square&logo=github&label=Star&color=4D6BFE&labelColor=1C2033"></a>
 </p>
 
 [开始之前](#start) · [三步连上](#pair) · [能干什么](#features) · [连接](#connect) · [托盘与后台](#tray) · [隐私](#privacy) · [开发](#dev) · [许可](#license)
@@ -48,7 +48,7 @@ DSH、Claude Code、Codex 都在这一台机器上干活；会话、审批和进
 
 **电脑干活，手机看着。** 桌面端是宿主，手机是遥控器。
 
-- **电脑**：macOS 12 或 Windows 10/11。macOS 的通用包（Apple 芯片与 Intel 都跑）和 Windows 安装包都在 [Releases](https://github.com/ShirazuNagisa/AGI-Mizar/releases)。
+- **电脑**：macOS 12 或 Windows 10/11。macOS 的通用包（Apple 芯片与 Intel 都跑）和 Windows 安装包都在 [Releases](https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases)。
 - **手机**：iPhone / iPad 需要 iOS 26 及以上，Android 8.0 及以上。App 不在应用商店里，走内测分发。
 - **引擎**：用哪个装哪个 —— DSH 要装 `dsh-mizar` 插件，Claude Code 和 Codex 要本机已经装好它们的 CLI。一个都不装，窗口也能开，只是里面没有会话。
 
@@ -95,7 +95,7 @@ flowchart LR
 
 **桌面端不开任何对外端口。** 所有连接都是出去的：DSH 插件拨回环进来，中继是一条出站 WebSocket。电脑上不需要放行任何入站端口。
 
-**中继可以自建。** 在「设置 → 服务器」里选自定义、填地址和访问码，那台服务器就是你的；[DSH-Mizar-Relay](https://github.com/ShirazuNagisa/DSH-Mizar-Relay) 是同一套服务端。自建模式不需要账户，手机改为从服务器上的电脑列表里选一台、输入电脑上显示的那串码。
+**中继可以自建。** 在「设置 → 服务器」里选自定义、填地址和访问码，那台服务器就是你的；[DSH-Mizar-Relay](https://github.com/DSH-Mizar-Dev/DSH-Mizar-Relay) 是同一套服务端。自建模式不需要账户，手机改为从服务器上的电脑列表里选一台、输入电脑上显示的那串码。
 
 <a id="tray"></a>
 
@@ -123,10 +123,10 @@ flowchart LR
 | | |
 |---|---|
 | 这个仓库 | 桌面端：内核、三个引擎的适配、手机侧服务端、Tauri 壳 |
-| [DSH-Mizar](https://github.com/ShirazuNagisa/DSH-Mizar) | DSH 插件：把 DSH 进程接到这里 |
-| [DSH-Mizar-iOS](https://github.com/ShirazuNagisa/DSH-Mizar-iOS) | iPhone / iPad App |
-| [DSH-Mizar-Relay](https://github.com/ShirazuNagisa/DSH-Mizar-Relay) | 中继服务器，也可以自己搭一套 |
-| [Mizarllm](https://github.com/ShirazuNagisa/Mizarllm) | 本轮是否完成的判官模型（可选） |
+| [DSH-Mizar](https://github.com/DSH-Mizar-Dev/DSH-Mizar) | DSH 插件：把 DSH 进程接到这里 |
+| [DSH-Mizar-iOS](https://github.com/DSH-Mizar-Dev/DSH-Mizar-iOS) | iPhone / iPad App |
+| [DSH-Mizar-Relay](https://github.com/DSH-Mizar-Dev/DSH-Mizar-Relay) | 中继服务器，也可以自己搭一套 |
+| [Mizarllm](https://github.com/DSH-Mizar-Dev/Mizarllm) | 本轮是否完成的判官模型（可选） |
 
 <a id="dev"></a>
 

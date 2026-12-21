@@ -27,7 +27,7 @@ jobs:
       - name: Check out the DSH helper plugin library
         uses: actions/checkout@v4
         with:
-          repository: ShirazuNagisa/DSH-Mizar
+          repository: DSH-Mizar-Dev/DSH-Mizar
           ref: 45c187d7f33685a442a1fee6abf57acc5ce5091a
           path: .ci-shared/dsh
           sparse-checkout: lib
