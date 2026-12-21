@@ -3258,6 +3258,29 @@ for line in sys.stdin:
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn write_mock_cli(dir: &Path, log_path: &Path) -> PathBuf {
+        let log_json = serde_json::to_string(&log_path.to_string_lossy().to_string()).unwrap();
+        let script = MOCK_SCRIPT.replace("__LOG__", &log_json);
+        #[cfg(unix)]
+        {
+            let script_path: PathBuf = dir.join("mock-agy");
+            fs::write(&script_path, script).unwrap();
+            make_executable(&script_path);
+            script_path
+        }
+        #[cfg(windows)]
+        {
+            // Windows cannot launch an extensionless Python script via its
+            // shebang, so write a .py file and a .cmd launcher that invokes it.
+            let py_path: PathBuf = dir.join("mock-agy.py");
+            fs::write(&py_path, script).unwrap();
+            let cmd_path: PathBuf = dir.join("mock-agy.cmd");
+            let launcher: &str = "@echo off\r\npython \"%~dp0mock-agy.py\" %*\r\n";
+            fs::write(&cmd_path, launcher).unwrap();
+            cmd_path
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mock_acp_covers_the_full_antigravity_surface() {
         let _guard = DATA_LOCK.lock().await;
@@ -3278,12 +3301,7 @@ for line in sys.stdin:
         )
         .unwrap();
         let log_path = temp.path().join("mock.log");
-        let script_path = temp.path().join("mock-agy");
-        let log_json = serde_json::to_string(&log_path.to_string_lossy().to_string()).unwrap();
-        let script = MOCK_SCRIPT.replace("__LOG__", &log_json);
-        fs::write(&script_path, script).unwrap();
-        #[cfg(unix)]
-        make_executable(&script_path);
+        let script_path = write_mock_cli(temp.path(), &log_path);
         let workdir = temp.path().join("work");
         fs::create_dir_all(&workdir).unwrap();
         let engine = AntigravityEngine::new(AntigravityConfig {
@@ -3742,11 +3760,7 @@ for line in sys.stdin:
         let cli_home = temp.path().join("cli-home");
         fs::create_dir_all(&cli_home).unwrap();
         let log_path = temp.path().join("mock.log");
-        let script_path = temp.path().join("mock-agy");
-        let log_json = serde_json::to_string(&log_path.to_string_lossy().to_string()).unwrap();
-        fs::write(&script_path, MOCK_SCRIPT.replace("__LOG__", &log_json)).unwrap();
-        #[cfg(unix)]
-        make_executable(&script_path);
+        let script_path = write_mock_cli(temp.path(), &log_path);
         let workdir = temp.path().join("work");
         fs::create_dir_all(&workdir).unwrap();
         let engine = AntigravityEngine::new(AntigravityConfig {
