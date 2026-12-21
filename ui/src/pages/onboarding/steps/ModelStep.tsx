@@ -212,7 +212,7 @@ export function ModelStep({
         <Button variant="ghost" size="sm" onClick={onLater}>
           稍后再下载
         </Button>
-        <span className="text-sm text-muted-foreground">之后可以在「设置 → 审批模型」里下载。</span>
+        <span className="text-sm text-muted-foreground">之后可以在「设置 → 叙事与审批模型」里下载。</span>
       </div>
     </section>
   )

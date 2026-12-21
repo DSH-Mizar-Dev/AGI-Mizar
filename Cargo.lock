@@ -300,6 +300,7 @@ name = "agi-lan"
 version = "0.3.2"
 dependencies = [
  "agi-platform",
+ "agi-protocol",
  "base64 0.22.1",
  "ed25519-dalek",
  "mdns-sd",
@@ -366,6 +367,7 @@ name = "agi-peer"
 version = "0.3.2"
 dependencies = [
  "agi-platform",
+ "agi-protocol",
  "anyhow",
  "futures-util",
  "reqwest 0.12.28",

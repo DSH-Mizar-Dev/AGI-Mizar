@@ -1,8 +1,11 @@
-import { useState } from 'react'
-import type { ModelCheck, ModelRuntime, ModelState } from '@/api'
+import { useEffect, useState } from 'react'
+import type { ModelCheck, ModelRuntime, ModelState, NarratorPrefs, NarratorTier } from '@/api'
 import { Button } from '@/components/ui/button'
+import { Field, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Spinner } from '@/components/ui/spinner'
+import { ChoiceCard } from '@/components/mizar/choice-card'
 import { ListGroup, ListRow, ListValue } from '@/components/mizar/list'
 import { Notice } from '@/components/mizar/notice'
 import { StatusDot } from '@/components/mizar/status-dot'
@@ -10,6 +13,32 @@ import { formatEta, formatGigabytes, formatModelVersion, formatSpeed } from '@/f
 import { kernel } from '@/lib/kernel'
 import { useDownloadSpeed } from '@/lib/use-download-speed'
 import { failureMessage } from '@/lib/utils'
+
+const NARRATOR_CHOICES: {
+  tier: NarratorTier
+  title: string
+  detail: string
+  hint: string
+}[] = [
+  {
+    tier: 'mizarllm',
+    title: 'Mizarllm',
+    detail: '本地端侧标准版',
+    hint: '延迟稳定，隐私完全留在本地',
+  },
+  {
+    tier: 'mizarllm_lite',
+    title: 'Mizarllm Lite',
+    detail: '本地端侧轻量化',
+    hint: '显著降低内存与算力占用',
+  },
+  {
+    tier: 'cloud',
+    title: '云端模型',
+    detail: 'OpenAI 兼容接口',
+    hint: '可填写 Endpoint、Model 与 API Key',
+  },
+]
 
 const RUNTIME_LABELS: Record<ModelRuntime['state'], string> = {
   stopped: '未运行',
@@ -26,18 +55,38 @@ const RUNTIME_DOTS: Record<ModelRuntime['state'], 'on' | 'off' | 'warn'> = {
 }
 
 /**
- * The model: what is installed, whether the sidecar that runs it is up, and the
- * two things a person does here — ask for a newer version, and go back one.
+ * The narrative judge, then the local model it can run.
+ *
+ * Local tiers save on click. Cloud waits for an explicit save so a half-typed
+ * endpoint is not stored, and so the API key is only sent when the person
+ * asks. The key is never copied into the snapshot, a notice, or a log.
  *
  * Progress does not live on this page: the kernel pushes `model_progress` and
  * the window hands the snapshot's download down, so closing the page mid-way
  * and coming back shows the same bar.
  */
-export function ApprovalModelTab({ model }: { model: ModelState | null }) {
+export function ApprovalModelTab({
+  model,
+  narrator,
+}: {
+  model: ModelState | null
+  narrator: NarratorPrefs | null
+}) {
   const [check, setCheck] = useState<ModelCheck | null>(null)
   const [checking, setChecking] = useState(false)
   const [busy, setBusy] = useState<'download' | 'cancel' | 'rollback' | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const savedTier: NarratorTier = narrator?.tier ?? 'mizarllm'
+  const [draftTier, setDraftTier] = useState<NarratorTier | null>(null)
+  const [tierBusy, setTierBusy] = useState(false)
+  const [cloudBusy, setCloudBusy] = useState(false)
+  const [tierError, setTierError] = useState<string | null>(null)
+  const shownTier = draftTier ?? savedTier
+  const tierLocked = tierBusy || cloudBusy
+
+  useEffect(() => {
+    setDraftTier((draft) => (draft === savedTier ? null : draft))
+  }, [savedTier])
 
   const runtime: ModelRuntime = model?.runtime ?? { state: 'stopped', port: null, detail: null }
   const active = model?.active ?? null
@@ -105,12 +154,62 @@ export function ApprovalModelTab({ model }: { model: ModelState | null }) {
     }
   }
 
+  async function chooseTier(next: NarratorTier) {
+    if (tierLocked || next === shownTier) return
+    setTierError(null)
+    if (next === 'cloud') {
+      setDraftTier(savedTier === 'cloud' ? null : 'cloud')
+      return
+    }
+    // Already the stored local tier: leave the cloud draft without a round trip.
+    if (next === savedTier) {
+      setDraftTier(null)
+      return
+    }
+    setDraftTier(next)
+    setTierBusy(true)
+    try {
+      await kernel.send({ op: 'set_narrator_prefs', tier: next })
+    } catch (failure) {
+      setDraftTier(null)
+      setTierError(failureMessage(failure, '没有切换叙事模型'))
+    } finally {
+      setTierBusy(false)
+    }
+  }
+
   return (
     <>
       <p className="text-sm leading-6 text-muted-foreground">
-        审批模型是用于判断用户轮次是否结束的端侧模型，旨在实现更好的手机端会话查看体验。
+        叙事与审批模型把一轮过程收成手机上的短句，并判断这一轮是否结束。本地两档延迟稳定，推理与隐私留在这台电脑上。
       </p>
-      <ListGroup>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {NARRATOR_CHOICES.map((choice) => (
+          <ChoiceCard
+            key={choice.tier}
+            title={choice.title}
+            detail={choice.detail}
+            hint={choice.hint}
+            selected={shownTier === choice.tier}
+            disabled={tierLocked}
+            onClick={() => void chooseTier(choice.tier)}
+          />
+        ))}
+      </div>
+      {tierBusy ? (
+        <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+          <Spinner className="size-3" />
+          正在保存…
+        </span>
+      ) : null}
+      {tierError === null ? null : <Notice tone="error">{tierError}</Notice>}
+      {shownTier === 'cloud' ? (
+        <CloudNarratorForm narrator={narrator} disabled={tierBusy} onBusyChange={setCloudBusy} />
+      ) : null}
+      <ListGroup
+        title="本地模型"
+        description="供 Mizarllm 与 Mizarllm Lite 使用。可检查更新、下载、取消或回滚。"
+      >
         <ListRow
           title="模型"
           trailing={
@@ -286,4 +385,184 @@ function CheckSummary({
     )
   }
   return <span className="text-sm text-muted-foreground">已是最新（{check.latest.version}）。</span>
+}
+
+/**
+ * Cloud endpoint, model name, and optional API key.
+ *
+ * The plaintext key lives only in this field until save or clear. It is not
+ * written into the snapshot, a notice, or the console. An empty key field
+ * omits `cloud_api_key`, which keeps the stored key.
+ */
+function CloudNarratorForm({
+  narrator,
+  disabled,
+  onBusyChange,
+}: {
+  narrator: NarratorPrefs | null
+  disabled: boolean
+  onBusyChange: (busy: boolean) => void
+}) {
+  const endpointFromServer = narrator?.cloudEndpoint ?? ''
+  const modelFromServer = narrator?.cloudModel ?? ''
+  const [endpoint, setEndpoint] = useState(endpointFromServer)
+  const [cloudModel, setCloudModel] = useState(modelFromServer)
+  const [apiKey, setApiKey] = useState('')
+  const [busy, setBusy] = useState<'save' | 'clear' | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [saved, setSaved] = useState<'config' | 'cleared' | null>(null)
+  const [keyOverride, setKeyOverride] = useState<boolean | null>(null)
+  const keySet = keyOverride ?? (narrator?.cloudApiKeySet ?? false)
+  const locked = disabled || busy !== null
+
+  useEffect(() => {
+    onBusyChange(busy !== null)
+    return () => onBusyChange(false)
+  }, [busy, onBusyChange])
+
+  useEffect(() => {
+    setEndpoint(endpointFromServer)
+    setCloudModel(modelFromServer)
+  }, [endpointFromServer, modelFromServer])
+
+  useEffect(() => {
+    setKeyOverride(null)
+  }, [narrator?.cloudApiKeySet])
+
+  function forgetStatus() {
+    setError(null)
+    setSaved(null)
+  }
+
+  async function save() {
+    const secret = apiKey
+    setBusy('save')
+    forgetStatus()
+    try {
+      await kernel.send({
+        op: 'set_narrator_prefs',
+        tier: 'cloud',
+        cloud_endpoint: endpoint.trim(),
+        cloud_model: cloudModel.trim(),
+        ...(secret === '' ? {} : { cloud_api_key: secret }),
+      })
+      setApiKey('')
+      if (secret !== '') setKeyOverride(true)
+      setSaved('config')
+    } catch (failure) {
+      setError(reportedFailure(failure, '没有保存云端配置', secret))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function clearKey() {
+    const secret = apiKey
+    setBusy('clear')
+    forgetStatus()
+    try {
+      await kernel.send({
+        op: 'set_narrator_prefs',
+        tier: 'cloud',
+        cloud_api_key: '',
+      })
+      setApiKey('')
+      setKeyOverride(false)
+      setSaved('cleared')
+    } catch (failure) {
+      setError(reportedFailure(failure, '没有清除密钥', secret))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      <Notice tone="warning">
+        云端模型可能会有不可预知的延迟，建议优先使用本地端侧模型以获得更稳定的实时过程推送。
+      </Notice>
+      <Field>
+        <FieldLabel htmlFor="narrator-cloud-endpoint">Endpoint URL</FieldLabel>
+        <Input
+          id="narrator-cloud-endpoint"
+          value={endpoint}
+          onChange={(event) => {
+            setEndpoint(event.target.value)
+            forgetStatus()
+          }}
+          placeholder="https://api.openai.com/v1"
+          autoCapitalize="off"
+          autoComplete="off"
+          spellCheck={false}
+          disabled={locked}
+          className="font-mono"
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="narrator-cloud-model">Model</FieldLabel>
+        <Input
+          id="narrator-cloud-model"
+          value={cloudModel}
+          onChange={(event) => {
+            setCloudModel(event.target.value)
+            forgetStatus()
+          }}
+          placeholder="gpt-4.1-mini"
+          autoCapitalize="off"
+          autoComplete="off"
+          spellCheck={false}
+          disabled={locked}
+          className="font-mono"
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="narrator-cloud-key">API Key</FieldLabel>
+        <Input
+          id="narrator-cloud-key"
+          type="password"
+          value={apiKey}
+          onChange={(event) => {
+            setApiKey(event.target.value)
+            forgetStatus()
+          }}
+          placeholder={keySet ? '已保存密钥，留空保持不变' : '可选'}
+          autoCapitalize="off"
+          autoComplete="new-password"
+          spellCheck={false}
+          disabled={locked}
+          className="font-mono tracking-wider"
+        />
+      </Field>
+      <div className="flex items-center justify-between gap-3">
+        {keySet ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void clearKey()}
+            disabled={locked}
+          >
+            {busy === 'clear' ? <Spinner /> : null}
+            清除密钥
+          </Button>
+        ) : (
+          <span />
+        )}
+        <Button type="button" size="sm" onClick={() => void save()} disabled={locked}>
+          {busy === 'save' ? <Spinner /> : null}
+          保存云端配置
+        </Button>
+      </div>
+      {error === null ? null : <Notice tone="error">{error}</Notice>}
+      {saved === 'config' ? <Notice tone="success">已保存云端配置。</Notice> : null}
+      {saved === 'cleared' ? <Notice tone="success">已清除密钥。</Notice> : null}
+    </div>
+  )
+}
+
+/** Drop a kernel error that repeats the key the operator just typed. */
+function reportedFailure(failure: unknown, fallback: string, secret: string): string {
+  const message = failureMessage(failure, fallback)
+  if (secret !== '' && message.includes(secret)) return fallback
+  return message
 }

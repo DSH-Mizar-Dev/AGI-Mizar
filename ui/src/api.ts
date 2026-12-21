@@ -408,6 +408,27 @@ export interface RemotePrefs {
   blocked: string[]
 }
 
+/**
+ * Which model writes the macro status line.
+ *
+ * `mizarllm` and `mizarllm_lite` are local sidecars. `cloud` is any
+ * OpenAI-compatible endpoint. Wire values are snake_case.
+ */
+export type NarratorTier = 'mizarllm' | 'mizarllm_lite' | 'cloud'
+
+/**
+ * The narrative-judge choice a window is allowed to see.
+ *
+ * CamelCase, matching `NarratorPrefs`. The cloud API key is not a field —
+ * only whether one is stored.
+ */
+export interface NarratorPrefs {
+  tier: NarratorTier
+  cloudEndpoint: string
+  cloudModel: string
+  cloudApiKeySet: boolean
+}
+
 export interface StateSnapshot {
   version: string
   /** `macos`, `windows` or `linux`: which machine this window draws for. */
@@ -428,6 +449,13 @@ export interface StateSnapshot {
   dshPlugin: DshPluginView
   /** The built-in tools the toolbox lists. */
   tools: ToolView[]
+  /**
+   * Which narrative judge this install uses.
+   *
+   * Absent on a snapshot written before the switch, which means the local
+   * Mizarllm tier and no cloud endpoint. The key itself never travels here.
+   */
+  narrator?: NarratorPrefs
 }
 
 /** One row in the toolbox. */
@@ -624,6 +652,19 @@ export type Command =
   | { op: 'dataset_share'; enabled: boolean }
   | { op: 'dataset_exclude'; projects: string[] }
   | { op: 'ping' }
+  | {
+      op: 'set_narrator_prefs'
+      tier: NarratorTier
+      /** Omit to leave the stored endpoint unchanged. */
+      cloud_endpoint?: string
+      /** Omit to leave the stored model name unchanged. */
+      cloud_model?: string
+      /**
+       * Omit to keep the stored key, `""` to clear it, or a new value to
+       * replace it. Never read this back from a snapshot or event.
+       */
+      cloud_api_key?: string
+    }
 
 export interface ApiError {
   code: string
@@ -648,6 +689,7 @@ export type ApiEvent =
   | { type: 'onboarding_changed'; done: boolean }
   | { type: 'dsh_plugin_changed'; plugin: DshPluginView }
   | { type: 'notice'; level: string; message: string }
+  | { type: 'narrator_prefs_changed'; narrator: NarratorPrefs }
 
 /** The token the shell put in this page's URL, when it used one. */
 function tokenFromLocation(): string {

@@ -227,7 +227,7 @@ export function SettingsPage({
 
 
           {tab === 'approval' ? (
-            <Section title="审批模型">
+            <Section title="叙事与审批模型">
               <p className="text-[12px] leading-6 text-muted-foreground">
                 审批模型是用于判断用户轮次是否结束的端侧模型，旨在实现更好的手机端会话查看体验。
               </p>
@@ -285,7 +285,7 @@ const SETTINGS_TABS = [
   { id: 'account', label: '账户' },
   { id: 'server', label: '服务器' },
   { id: 'devices', label: '设备与连接' },
-  { id: 'approval', label: '审批模型' },
+  { id: 'approval', label: '叙事与审批模型' },
   { id: 'appearance', label: '外观' },
   { id: 'startup', label: '启动与窗口' },
   { id: 'privacy', label: '数据与隐私' },

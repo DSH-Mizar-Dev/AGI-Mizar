@@ -77,6 +77,12 @@ pub struct Row {
     /// Epoch milliseconds when this row began waiting, if it is waiting.
     pub waiting_since: Option<i64>,
     pub status: RowStatus,
+    /// The open narrative line. Omitted on the wire when the host has none.
+    ///
+    /// The tracker does not compare this: a focus-only change is published by
+    /// the activity loop, and the row stored here keeps `None` so a repeated
+    /// session update is still "the same card".
+    pub focus: Option<String>,
 }
 
 /// One approval waiting for the operator.
@@ -198,6 +204,7 @@ pub fn snapshot_card(sessions: &[Session], interactions: &[Interaction]) -> Card
                 .get(session.key.to_string().as_str())
                 .copied()
                 .unwrap_or(RowStatus::Running),
+            focus: None,
         })
         .collect();
     rows.sort_by_key(|row| row.running_since);
@@ -280,6 +287,7 @@ impl Tracker {
             running_since: now_ms,
             waiting_since: None,
             status: RowStatus::Running,
+            focus: None,
         });
         // Oldest first, and a tie broken by insertion so two turns that started
         // in the same millisecond keep a stable order.
@@ -536,6 +544,9 @@ pub fn activity_body(
                 if let Some(waiting_since) = row.waiting_since {
                     value["waitingSince"] = json!(waiting_since);
                 }
+                if let Some(focus) = row.focus.as_deref().map(str::trim).filter(|focus| !focus.is_empty()) {
+                    value["focus"] = json!(focus);
+                }
                 value
             })
             .collect::<Vec<_>>(),
@@ -567,6 +578,7 @@ pub fn activity_body(
 ///   - end_live_activity: whether the card has no rows left.
 ///   - except: devices that are looking at the app.
 /// - Returns: the JSON body.
+#[allow(clippy::too_many_arguments)] // summary is one more field of this same notification body
 pub fn turn_end_body(
     title: &str,
     session: &SessionKey,
@@ -575,18 +587,21 @@ pub fn turn_end_body(
     zh: bool,
     host_id: &str,
     host_name: &str,
+    summary: Option<&str>,
 ) -> Value {
     let name = if title.trim().is_empty() {
         if zh { "会话" } else { "Session" }.to_string()
     } else {
         title.trim().to_string()
     };
-    let (headline, body) = if zh {
+    let (headline, generic) = if zh {
         ("会话已完成".to_string(), format!("{name} 已完成"))
     } else {
         ("Turn finished".to_string(), format!("{name} is done"))
     };
-    json!({
+    let summary = summary.map(str::trim).filter(|text| !text.is_empty());
+    let body = summary.unwrap_or(generic.as_str()).to_string();
+    let mut value = json!({
         "kind": "turn_end",
         "title": headline,
         "body": body,
@@ -597,7 +612,11 @@ pub fn turn_end_body(
         "hostId": host_id,
         "hostName": host_name,
         "exceptDeviceIds": except,
-    })
+    });
+    if let Some(summary) = summary {
+        value["summary"] = json!(summary);
+    }
+    value
 }
 
 #[cfg(test)]
@@ -748,6 +767,7 @@ mod tests {
                 running_since: 1_000,
                 waiting_since: Some(1),
                 status: RowStatus::WaitingApproval,
+                focus: None,
             }],
             approvals: vec![Approval {
                 request_id: "r1".to_string(),
@@ -800,6 +820,7 @@ mod tests {
                     running_since: 5_000,
                     waiting_since: None,
                     status: RowStatus::Running,
+                    focus: None,
                 },
                 Row {
                     session_id: "dsh:b".to_string(),
@@ -807,6 +828,7 @@ mod tests {
                     running_since: 5_000,
                     waiting_since: None,
                     status: RowStatus::Running,
+                    focus: None,
                 },
             ],
             approvals: Vec::new(),
@@ -965,14 +987,16 @@ mod tests {
             false,
             "host-id",
             "Host",
+            None,
         );
         assert_eq!(body["kind"], "turn_end");
         assert_eq!(body["sessionId"], "dsh:a");
         assert_eq!(body["endLiveActivity"], true);
         assert_eq!(body["body"], "Fix the tests is done");
+        assert!(body.get("summary").is_none());
 
         // A session with no title still gets a sentence rather than an empty one.
-        let unnamed = turn_end_body("", &key("b"), false, &[], false, "host-id", "Host");
+        let unnamed = turn_end_body("", &key("b"), false, &[], false, "host-id", "Host", None);
         assert_eq!(unnamed["body"], "Session is done");
         assert_eq!(unnamed["endLiveActivity"], false);
 
@@ -986,10 +1010,57 @@ mod tests {
             true,
             "host-id",
             "Host",
+            None,
         );
         assert_eq!(zh["title"], "会话已完成");
         assert_eq!(zh["body"], "Fix the tests 已完成");
-        let zh_unnamed = turn_end_body("", &key("d"), false, &[], true, "host-id", "Host");
+        let zh_unnamed = turn_end_body("", &key("d"), false, &[], true, "host-id", "Host", None);
         assert_eq!(zh_unnamed["body"], "会话 已完成");
+
+        let summarized = turn_end_body(
+            "Fix the tests",
+            &key("e"),
+            false,
+            &[],
+            true,
+            "host-id",
+            "Host",
+            Some("已修好测试"),
+        );
+        assert_eq!(summarized["title"], "会话已完成");
+        assert_eq!(summarized["body"], "已修好测试");
+        assert_eq!(summarized["summary"], "已修好测试");
+    }
+
+    #[test]
+    fn an_activity_row_carries_focus_only_when_the_host_has_one() {
+        let mut row = Row {
+            session_id: "dsh:a".to_string(),
+            title: "Build".to_string(),
+            running_since: 1,
+            waiting_since: None,
+            status: RowStatus::Running,
+            focus: None,
+        };
+        let card = Card {
+            rows: vec![row.clone()],
+            approvals: Vec::new(),
+            pending: Vec::new(),
+        };
+        let plain = activity_body(&card, &[], "id", "host", 1);
+        assert!(plain["rows"][0].get("focus").is_none());
+        row.focus = Some("正在修改测试".to_string());
+        let focused = activity_body(
+            &Card {
+                rows: vec![row],
+                approvals: Vec::new(),
+                pending: Vec::new(),
+            },
+            &[],
+            "id",
+            "host",
+            1,
+        );
+        assert_eq!(focused["rows"][0]["focus"], "正在修改测试");
     }
 }

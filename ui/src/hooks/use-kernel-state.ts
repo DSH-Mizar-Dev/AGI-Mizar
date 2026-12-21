@@ -92,6 +92,11 @@ export function useKernelState(): {
               current === null ? current : { ...current, dshPlugin: event.plugin },
             )
             return
+          case 'narrator_prefs_changed':
+            setSnapshot((current) =>
+              current === null ? current : { ...current, narrator: event.narrator },
+            )
+            return
           default:
             return
         }

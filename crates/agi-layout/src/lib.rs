@@ -35,8 +35,16 @@ use agi_protocol::SessionState;
 use async_trait::async_trait;
 
 pub mod model;
+pub mod narrative;
+pub mod narrator;
 pub mod states;
 pub use model::{Backend, LabelMap, ManifestError, ManifestJudge, ModelManifest, ModelRegistry};
+pub use narrative::{describe_command, CommandPhrase, NarrativeEvent, NarrativeMachine};
+pub use narrator::{
+    chat_message_text, clean_narrator_line, focus_category, parse_settlement, FocusCategory,
+    FocusThrottle, Narrator, NarratorInput, OpenAiChatNarrator, RuleNarrator, TurnSettlement,
+    CLOUD_NARRATOR_TIMEOUT, LOCAL_NARRATOR_TIMEOUT,
+};
 pub use states::{JournalEntry, StateMachine, JOURNAL_MAX_BYTES};
 
 use serde::{Deserialize, Serialize};

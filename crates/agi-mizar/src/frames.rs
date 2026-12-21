@@ -313,7 +313,24 @@ impl ClientFrame {
             engine: field("engine"),
             account_id: field("accountId"),
             capabilities: list("capabilities"),
+            locale: field("locale"),
         })
+    }
+}
+
+/// The narrative language a `hello` locale names.
+///
+/// `zh` and `en` are exact. A regional tag (`zh-Hans`, `en-US`, `zh_CN`)
+/// follows its language prefix. Anything else is ignored and the host keeps
+/// the language it already had.
+pub fn narrative_locale_of(text: &str) -> Option<agi_protocol::NarrativeLocale> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") {
+        Some(agi_protocol::NarrativeLocale::Zh)
+    } else if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
+        Some(agi_protocol::NarrativeLocale::En)
+    } else {
+        None
     }
 }
 
@@ -370,6 +387,8 @@ pub struct Hello {
     /// point: the host writes an offline mailbox only for a phone that has said
     /// `stash.v1`, so an old client sees no extra traffic at all.
     pub capabilities: Vec<String>,
+    /// `zh`, `en`, or a regional tag such as `zh-Hans`. Absent on an older phone.
+    pub locale: Option<String>,
 }
 
 /// Rebuild the DSH event shape the phone decodes from one shared record.
@@ -515,6 +534,9 @@ pub struct SessionRow {
     /// body identity, not that a phone's cached body is current.
     #[serde(rename = "contentRevision", skip_serializing_if = "Option::is_none")]
     pub content_revision: Option<String>,
+    /// Where this session was delegated from, when the host knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<agi_protocol::DelegationProvenance>,
 }
 
 /// The context reading on a `session.list` row, in the shape the phones decode.

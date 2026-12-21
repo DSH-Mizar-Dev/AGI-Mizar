@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agi_peer::{Credentials, PeerClient, PeerError};
+use agi_protocol::{DelegationProvenance, DelegationTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -66,6 +67,10 @@ pub struct RemoteLaunch {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// The session that asked, when one could be named.
+    pub caller_session_id: Option<String>,
+    pub caller_engine: Option<String>,
+    pub caller_title: Option<String>,
 }
 
 /// One delegation the window/tool can read.
@@ -116,7 +121,34 @@ pub struct Delegation {
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<i64>,
+    /// The session that started this delegation. Absent on records written
+    /// before bidirectional provenance existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_title: Option<String>,
+    /// The engine the target session belongs to. Old records read as DSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_engine: Option<String>,
 }
+
+/// A target session the caller's narrative can jump to.
+///
+/// Emitted when the target session id is known, and again when settlement
+/// updates `archived`. Desktop-D3B feeds `target` to
+/// `NarrativeMachine::on_remote_delegation` on `caller_session_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationPortalUpdate {
+    pub caller_session_id: Option<String>,
+    pub caller_engine: Option<String>,
+    pub caller_title: Option<String>,
+    pub target: DelegationTarget,
+}
+
+/// Where a portal update is announced. Called outside the record lock.
+pub type PortalSink = Arc<dyn Fn(&DelegationPortalUpdate) + Send + Sync>;
 
 fn default_route() -> String {
     "wan".to_string()
@@ -181,7 +213,14 @@ pub trait LocalAgent: Send + Sync {
     fn status(&self) -> (bool, Option<String>);
 
     /// The agent's own name for a new session, in this workspace.
-    async fn create_session(&self, cwd: Option<&str>) -> Result<String, String>;
+    ///
+    /// `provenance` is where the session came from. The local agent stores it
+    /// against the new session; a `None` is an ordinary session with no portal.
+    async fn create_session(
+        &self,
+        cwd: Option<&str>,
+        provenance: Option<DelegationProvenance>,
+    ) -> Result<String, String>;
 
     /// Choose the model (and reasoning level) for a session.
     async fn set_model(
@@ -226,6 +265,10 @@ pub struct RemoteManager {
     /// Read at settlement, not at start: a person who turns the switch off while
     /// a task runs does not want the session they are watching to disappear.
     auto_archive: AtomicBool,
+    /// This computer, as a provenance record names the caller.
+    host: Mutex<(String, String)>,
+    /// Target-session updates for the caller's narrative machine.
+    portal: Mutex<Option<PortalSink>>,
 }
 
 impl RemoteManager {
@@ -241,7 +284,33 @@ impl RemoteManager {
             // On unless somebody says otherwise: a build that predates the
             // switch must behave like the one that ships with it.
             auto_archive: AtomicBool::new(true),
+            host: Mutex::new((String::new(), String::new())),
+            portal: Mutex::new(None),
         })
+    }
+
+    /// Remember which computer is asking, for provenance on the next start.
+    pub fn remember_host(&self, id: impl Into<String>, name: impl Into<String>) {
+        let mut host = self
+            .host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = id.into();
+        let name = name.into();
+        if !id.is_empty() {
+            host.0 = id;
+        }
+        if !name.is_empty() {
+            host.1 = name;
+        }
+    }
+
+    /// Install the sink Desktop-D3B uses to bind a remote row to its target.
+    pub fn set_portal_sink(&self, sink: PortalSink) {
+        *self
+            .portal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     /// Attach this computer's own DSH, so `start_local` can drive it.
@@ -387,6 +456,15 @@ impl RemoteManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(id)
             .cloned()
+    }
+
+    /// Announce one seeded record the way a live settlement would.
+    ///
+    /// [`seed`] does not publish: a test that wants the narrative hub to see
+    /// the target calls this after inserting the record.
+    #[cfg(test)]
+    pub(crate) fn publish_portal_for_test(&self, record: &Delegation) {
+        self.publish_portal(record);
     }
 
     /// Insert a record without a network round trip.
@@ -558,20 +636,11 @@ impl RemoteManager {
         self: &Arc<Self>,
         peer: PeerRef,
         credentials: Credentials,
-        cwd: Option<String>,
+        launch: RemoteLaunch,
         prompt: String,
         session: String,
     ) -> Result<Delegation, String> {
-        self.start_wan(
-            peer,
-            credentials,
-            RemoteLaunch {
-                cwd,
-                ..RemoteLaunch::default()
-            },
-            prompt,
-            Some(session),
-        )
+        self.start_wan(peer, credentials, launch, prompt, Some(session))
     }
 
     fn start_wan(
@@ -609,6 +678,10 @@ impl RemoteManager {
             approval: None,
             started_at: now_ms(),
             ended_at: None,
+            caller_session_id: launch.caller_session_id.clone(),
+            caller_engine: launch.caller_engine.clone(),
+            caller_title: launch.caller_title.clone(),
+            target_engine: Some("dsh".to_string()),
         };
         self.records
             .lock()
@@ -702,21 +775,11 @@ impl RemoteManager {
         peer: PeerRef,
         address: std::net::SocketAddr,
         credentials: agi_lan::LanCredentials,
-        cwd: Option<String>,
+        launch: RemoteLaunch,
         prompt: String,
         session: String,
     ) -> Result<Delegation, String> {
-        self.start_lan_inner(
-            peer,
-            address,
-            credentials,
-            RemoteLaunch {
-                cwd,
-                ..RemoteLaunch::default()
-            },
-            prompt,
-            Some(session),
-        )
+        self.start_lan_inner(peer, address, credentials, launch, prompt, Some(session))
     }
 
     fn start_lan_inner(
@@ -754,6 +817,10 @@ impl RemoteManager {
             approval: None,
             started_at: now_ms(),
             ended_at: None,
+            caller_session_id: launch.caller_session_id.clone(),
+            caller_engine: launch.caller_engine.clone(),
+            caller_title: launch.caller_title.clone(),
+            target_engine: Some("dsh".to_string()),
         };
         self.records
             .lock()
@@ -838,6 +905,10 @@ impl RemoteManager {
             approval: None,
             started_at: now_ms(),
             ended_at: None,
+            caller_session_id: launch.caller_session_id.clone(),
+            caller_engine: launch.caller_engine.clone(),
+            caller_title: launch.caller_title.clone(),
+            target_engine: Some("dsh".to_string()),
         };
         self.records
             .lock()
@@ -995,18 +1066,100 @@ impl RemoteManager {
             notice.error.clone(),
         );
         self.announce(&notice, "settled");
+        self.publish_portal(&notice);
     }
 
     fn set_session(&self, id: &str, session: String) {
-        let mut records = self
-            .records
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(record) = records.get_mut(id) {
+        let record = {
+            let mut records = self
+                .records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(record) = records.get_mut(id) else {
+                return;
+            };
             record.session_id = Some(session);
-        }
-        drop(records);
+            record.clone()
+        };
         self.save();
+        self.publish_portal(&record);
+    }
+
+    fn host_parts(&self) -> (String, String) {
+        let host = self
+            .host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let name = if host.1.is_empty() {
+            agi_platform::host_name()
+        } else {
+            host.1
+        };
+        let id = if host.0.is_empty() {
+            name.clone()
+        } else {
+            host.0
+        };
+        (id, name)
+    }
+
+    fn provenance_of(&self, id: &str) -> Option<DelegationProvenance> {
+        self.get(id).map(|record| self.provenance_from(&record))
+    }
+
+    fn provenance_from(&self, record: &Delegation) -> DelegationProvenance {
+        let (caller_host_id, caller_host_name) = self.host_parts();
+        let prompt_preview =
+            (!record.prompt_preview.is_empty()).then(|| record.prompt_preview.clone());
+        DelegationProvenance {
+            delegation_id: record.id.clone(),
+            route: record.route.clone(),
+            caller_host_id,
+            caller_host_name,
+            caller_engine: record.caller_engine.clone().unwrap_or_default(),
+            caller_session_id: record.caller_session_id.clone().unwrap_or_default(),
+            caller_title: record.caller_title.clone(),
+            prompt_preview,
+        }
+    }
+
+    fn publish_portal(&self, record: &Delegation) {
+        let Some(session_id) = record.session_id.clone() else {
+            return;
+        };
+        let (host_id, _) = self.host_parts();
+        let target_host_id = if record.route == ROUTE_LOCAL || record.peer == LOCAL_PEER {
+            (!host_id.is_empty()).then_some(host_id)
+        } else {
+            Some(record.peer.clone())
+        };
+        let update = DelegationPortalUpdate {
+            caller_session_id: record.caller_session_id.clone(),
+            caller_engine: record.caller_engine.clone(),
+            caller_title: record.caller_title.clone(),
+            target: DelegationTarget {
+                delegation_id: record.id.clone(),
+                route: record.route.clone(),
+                target_host_id,
+                target_host_name: record.peer_name.clone(),
+                target_engine: record
+                    .target_engine
+                    .clone()
+                    .filter(|engine| !engine.is_empty())
+                    .unwrap_or_else(|| "dsh".to_string()),
+                target_session_id: session_id,
+                archived: record.archived,
+            },
+        };
+        let sink = self
+            .portal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(&update);
+        }
     }
 
     fn prune(&self) {
@@ -1108,12 +1261,15 @@ async fn run_one(
         .map_err(|error| RunFailure::early(RemoteState::Failed, error.to_string(), "connect"))?;
     let session = match existing_session {
         Some(session) => session,
-        None => client
-            .create_session(launch.cwd.as_deref())
-            .await
-            .map_err(|error| {
-                RunFailure::early(RemoteState::Failed, error.to_string(), "session.create")
-            })?,
+        None => {
+            let provenance = manager.provenance_of(id);
+            client
+                .create_session_with_provenance(launch.cwd.as_deref(), provenance.as_ref())
+                .await
+                .map_err(|error| {
+                    RunFailure::early(RemoteState::Failed, error.to_string(), "session.create")
+                })?
+        }
     };
     manager.set_session(id, session.clone());
     if let (Some(provider), Some(model)) = (launch.provider.as_deref(), launch.model.as_deref()) {
@@ -1189,12 +1345,15 @@ async fn run_lan_one(
         })?;
     let session = match existing_session {
         Some(session) => session,
-        None => client
-            .create_session(launch.cwd.as_deref())
-            .await
-            .map_err(|error| {
-                RunFailure::early(RemoteState::Failed, error.to_string(), "lan.session.create")
-            })?,
+        None => {
+            let provenance = manager.provenance_of(id);
+            client
+                .create_session_with_provenance(launch.cwd.as_deref(), provenance.as_ref())
+                .await
+                .map_err(|error| {
+                    RunFailure::early(RemoteState::Failed, error.to_string(), "lan.session.create")
+                })?
+        }
     };
     manager.set_session(id, session.clone());
     if let (Some(provider), Some(model)) = (launch.provider.as_deref(), launch.model.as_deref()) {
@@ -1268,7 +1427,7 @@ async fn run_local_one(
     let session = match existing_session {
         Some(session) => session,
         None => agent
-            .create_session(launch.cwd.as_deref())
+            .create_session(launch.cwd.as_deref(), manager.provenance_of(id))
             .await
             .map_err(|message| {
                 RunFailure::early(RemoteState::Failed, message, "local.session.create")
@@ -1391,7 +1550,36 @@ mod tests {
             approval: None,
             started_at: 1,
             ended_at: None,
+            caller_session_id: None,
+            caller_engine: None,
+            caller_title: None,
+            target_engine: None,
         }
+    }
+
+    #[test]
+    fn an_old_delegation_record_loads_without_caller_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delegations.json");
+        let old = serde_json::json!([{
+            "id": "d-old",
+            "peer": "peer",
+            "peerName": "B",
+            "state": "done",
+            "route": "wan",
+            "promptPreview": "do it",
+            "archived": false,
+            "startedAt": 1
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let manager = RemoteManager::new();
+        manager.load(path);
+        let record = manager.get("d-old").expect("the old record loads");
+        assert_eq!(record.state, RemoteState::Done);
+        assert!(record.caller_session_id.is_none());
+        assert!(record.caller_engine.is_none());
+        assert!(record.caller_title.is_none());
+        assert!(record.target_engine.is_none());
     }
 
     #[test]
@@ -1485,6 +1673,10 @@ mod tests {
                 approval: None,
                 started_at: 1,
                 ended_at: Some(2),
+                caller_session_id: None,
+                caller_engine: None,
+                caller_title: None,
+                target_engine: None,
             },
             "settled",
         );
@@ -1570,6 +1762,8 @@ mod tests {
         archived: Mutex<Vec<String>>,
         /// The cwd `create_session` was handed; `None` when it was never called.
         created: Mutex<Option<Option<String>>>,
+        /// Provenance handed to `create_session`, when the delegation had one.
+        provenance: Mutex<Option<DelegationProvenance>>,
     }
 
     impl FakeLocal {
@@ -1578,6 +1772,7 @@ mod tests {
                 session: session.to_string(),
                 archived: Mutex::new(Vec::new()),
                 created: Mutex::new(None),
+                provenance: Mutex::new(None),
             })
         }
     }
@@ -1588,8 +1783,13 @@ mod tests {
             (true, None)
         }
 
-        async fn create_session(&self, cwd: Option<&str>) -> Result<String, String> {
+        async fn create_session(
+            &self,
+            cwd: Option<&str>,
+            provenance: Option<DelegationProvenance>,
+        ) -> Result<String, String> {
             *self.created.lock().unwrap() = Some(cwd.map(str::to_string));
+            *self.provenance.lock().unwrap() = provenance;
             Ok(self.session.clone())
         }
 
@@ -1664,6 +1864,75 @@ mod tests {
         assert_eq!(
             *agent.created.lock().unwrap(),
             Some(Some("C:\\work".to_string()))
+        );
+    }
+
+    /// The portal hears the target session as soon as it exists, then again
+    /// when settlement updates `archived`. The local agent keeps the provenance.
+    #[tokio::test]
+    async fn a_local_delegation_publishes_its_target_and_provenance() {
+        let agent = FakeLocal::new("dsh:local-portal");
+        let manager = RemoteManager::new();
+        manager.remember_host("host-1", "This Mac");
+        manager.set_local_agent(agent.clone());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        manager.set_portal_sink(Arc::new(move |update| {
+            sink.lock().unwrap().push(update.clone());
+        }));
+        let record = manager
+            .start_local(
+                RemoteLaunch {
+                    caller_session_id: Some("claude:sess-12".to_string()),
+                    caller_engine: Some("claude".to_string()),
+                    caller_title: Some("Fix the build".to_string()),
+                    ..RemoteLaunch::default()
+                },
+                "summarise the repo".to_string(),
+                None,
+            )
+            .expect("the local delegation starts");
+
+        for _ in 0..50 {
+            if seen.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let updates = seen.lock().unwrap().clone();
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(
+            updates[0].caller_session_id.as_deref(),
+            Some("claude:sess-12")
+        );
+        assert_eq!(updates[0].caller_engine.as_deref(), Some("claude"));
+        assert_eq!(updates[0].caller_title.as_deref(), Some("Fix the build"));
+        assert_eq!(updates[0].target.delegation_id, record.id);
+        assert_eq!(updates[0].target.route, ROUTE_LOCAL);
+        assert_eq!(updates[0].target.target_host_id.as_deref(), Some("host-1"));
+        assert_eq!(updates[0].target.target_host_name, "本机 DSH");
+        assert_eq!(updates[0].target.target_engine, "dsh");
+        assert_eq!(updates[0].target.target_session_id, "dsh:local-portal");
+        assert!(!updates[0].target.archived);
+        assert!(updates[1].target.archived);
+        assert_eq!(updates[1].target.target_session_id, "dsh:local-portal");
+
+        let provenance = agent
+            .provenance
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("create_session received provenance");
+        assert_eq!(provenance.delegation_id, record.id);
+        assert_eq!(provenance.route, ROUTE_LOCAL);
+        assert_eq!(provenance.caller_host_id, "host-1");
+        assert_eq!(provenance.caller_host_name, "This Mac");
+        assert_eq!(provenance.caller_engine, "claude");
+        assert_eq!(provenance.caller_session_id, "claude:sess-12");
+        assert_eq!(provenance.caller_title.as_deref(), Some("Fix the build"));
+        assert_eq!(
+            provenance.prompt_preview.as_deref(),
+            Some("summarise the repo")
         );
     }
 

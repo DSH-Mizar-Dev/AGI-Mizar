@@ -49,12 +49,24 @@ impl LocalAgent for LocalDsh {
         }
     }
 
-    async fn create_session(&self, cwd: Option<&str>) -> Result<String, String> {
-        self.engine()?
+    async fn create_session(
+        &self,
+        cwd: Option<&str>,
+        provenance: Option<agi_protocol::DelegationProvenance>,
+    ) -> Result<String, String> {
+        let key = self
+            .engine()?
             .create(cwd)
             .await
-            .map(|key| key.to_string())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(provenance) = provenance {
+            if let Some(core) = self.core.upgrade() {
+                if let Err(error) = core.narrative_store().save_provenance(&key, &provenance) {
+                    tracing::debug!("delegation provenance was not stored: {error}");
+                }
+            }
+        }
+        Ok(key.to_string())
     }
 
     async fn set_model(

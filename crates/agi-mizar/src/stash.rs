@@ -565,8 +565,26 @@ pub fn plan_allows(plan: &str, paid_until: Option<i64>, now: i64) -> bool {
     plan == "paid" && paid_until.is_some_and(|until| until > now)
 }
 
+/// A settled narrative is the phone's last look at the turn, same as a terminal
+/// state frame. Anything still moving only marks the mailbox dirty.
+fn narrative_flushes_now(event: &agi_layout::NarrativeEvent) -> bool {
+    match event {
+        agi_layout::NarrativeEvent::Answer(answer) => answer.final_,
+        agi_layout::NarrativeEvent::Update(update) => {
+            update.segment.ended_at.is_some()
+                || matches!(
+                    update.segment.phase,
+                    agi_protocol::NarrativePhase::Completed
+                        | agi_protocol::NarrativePhase::Interrupted
+                        | agi_protocol::NarrativePhase::Stalled
+                )
+        }
+    }
+}
+
 async fn run(shared: Arc<Shared>, mut signals: mpsc::UnboundedReceiver<Signal>) {
     let mut states = shared.core.subscribe_states();
+    let mut narratives = shared.core.subscribe_narrative();
     let mut fallback = tokio::time::interval(FALLBACK);
     fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut debouncer = Debouncer::default();
@@ -606,6 +624,21 @@ async fn run(shared: Arc<Shared>, mut signals: mpsc::UnboundedReceiver<Signal>) 
                         } else {
                             debouncer.trigger(Instant::now());
                         }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            narrative = narratives.recv() => match narrative {
+                Ok(event) => {
+                    if !shared.has_detached() {
+                        continue;
+                    }
+                    if narrative_flushes_now(&event) {
+                        debouncer.clear();
+                        shared.flush().await;
+                    } else {
+                        debouncer.trigger(Instant::now());
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -947,6 +980,65 @@ mod tests {
     use super::*;
     use agi_protocol::SessionState;
     use base64::Engine;
+
+    fn narrative_segment(
+        phase: agi_protocol::NarrativePhase,
+    ) -> agi_protocol::TurnNarrativeSegment {
+        agi_protocol::TurnNarrativeSegment {
+            segment_id: "seg".into(),
+            turn: None,
+            anchor_seq: None,
+            phase,
+            focus: "reading".into(),
+            summary: None,
+            started_at: 1,
+            ended_at: None,
+            thinking: None,
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_settled_narrative_flushes_the_mailbox_immediately() {
+        let final_answer = agi_protocol::NarrativeAnswerEvent {
+            session_id: "dsh:s".into(),
+            segment_id: "seg".into(),
+            turn: None,
+            delta: String::new(),
+            full: true,
+            final_: true,
+        };
+        assert!(narrative_flushes_now(&agi_layout::NarrativeEvent::Answer(
+            final_answer
+        )));
+        let partial = agi_protocol::NarrativeAnswerEvent {
+            session_id: "dsh:s".into(),
+            segment_id: "seg".into(),
+            turn: None,
+            delta: "…".into(),
+            full: false,
+            final_: false,
+        };
+        assert!(!narrative_flushes_now(&agi_layout::NarrativeEvent::Answer(
+            partial
+        )));
+        let settled =
+            agi_layout::NarrativeEvent::Update(Box::new(agi_protocol::NarrativeUpdateEvent {
+                session_id: "dsh:s".into(),
+                revision: 1,
+                segment: narrative_segment(agi_protocol::NarrativePhase::Completed),
+                provenance: None,
+            }));
+        assert!(narrative_flushes_now(&settled));
+        let running =
+            agi_layout::NarrativeEvent::Update(Box::new(agi_protocol::NarrativeUpdateEvent {
+                session_id: "dsh:s".into(),
+                revision: 2,
+                segment: narrative_segment(agi_protocol::NarrativePhase::Running),
+                provenance: None,
+            }));
+        assert!(!narrative_flushes_now(&running));
+    }
 
     fn vectors() -> serde_json::Value {
         let path = concat!(

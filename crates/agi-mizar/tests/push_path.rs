@@ -128,6 +128,7 @@ fn card() -> activity::Card {
             running_since: 1_700_000_000_000,
             waiting_since: None,
             status: activity::RowStatus::Running,
+            focus: None,
         }],
         approvals: vec![],
         pending: vec![],

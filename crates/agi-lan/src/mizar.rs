@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use agi_protocol::DelegationProvenance;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -117,10 +118,19 @@ impl LanMizarClient {
     }
 
     pub async fn create_session(&self, cwd: Option<&str>) -> Result<String, LanError> {
-        let payload = match cwd {
-            Some(cwd) if !cwd.trim().is_empty() => json!({ "cwd": cwd }),
-            _ => json!({}),
-        };
+        self.create_session_with_provenance(cwd, None).await
+    }
+
+    /// Start a session and attach where the delegation came from.
+    ///
+    /// Absent provenance is left off the payload, so an older caller still
+    /// sends `{cwd}` or `{}`.
+    pub async fn create_session_with_provenance(
+        &self,
+        cwd: Option<&str>,
+        provenance: Option<&DelegationProvenance>,
+    ) -> Result<String, LanError> {
+        let payload = session_create_payload(cwd, provenance).map_err(LanError::Remote)?;
         let answer = self.request("session.create", payload).await?;
         answer
             .get("sessionId")
@@ -368,6 +378,48 @@ fn final_text(records: &[Value], turn: u32) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
+/// `session.create` body. Provenance is attached only when the caller has one.
+fn session_create_payload(
+    cwd: Option<&str>,
+    provenance: Option<&DelegationProvenance>,
+) -> Result<Value, String> {
+    let mut payload = match cwd {
+        Some(cwd) if !cwd.trim().is_empty() => json!({ "cwd": cwd }),
+        _ => json!({}),
+    };
+    if let Some(provenance) = provenance {
+        payload["provenance"] = serde_json::to_value(provenance)
+            .map_err(|error| format!("could not encode provenance: {error}"))?;
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_create_attaches_provenance_only_when_one_was_given() {
+        assert_eq!(session_create_payload(None, None).unwrap(), json!({}));
+        assert_eq!(session_create_payload(Some("  "), None).unwrap(), json!({}));
+        let provenance = DelegationProvenance {
+            delegation_id: "d1".into(),
+            route: "lan".into(),
+            caller_host_id: "host".into(),
+            caller_host_name: "Mac".into(),
+            caller_engine: "claude".into(),
+            caller_session_id: "claude:sess-12".into(),
+            caller_title: None,
+            prompt_preview: None,
+        };
+        let payload = session_create_payload(Some("/work"), Some(&provenance)).unwrap();
+        assert_eq!(payload["cwd"], "/work");
+        assert_eq!(payload["provenance"]["delegationId"], "d1");
+        assert_eq!(payload["provenance"]["route"], "lan");
+        assert_eq!(payload["provenance"]["callerSessionId"], "claude:sess-12");
+    }
 }
 
 // Small module so the poll interval is named once and testable.

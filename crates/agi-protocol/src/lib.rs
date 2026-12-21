@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod domain;
 pub mod engine;
 pub mod link;
+pub mod narrative;
 pub mod session_state;
 pub mod settings;
 pub mod skills;
@@ -24,11 +25,18 @@ pub mod state_frame;
 pub mod usage;
 
 pub use account::{AccountDesktop, AccountDevice, AccountUser};
+pub use api::{NarratorPrefs, NarratorTier};
 pub use domain::{
     AttachmentKind, Interaction, InteractionKind, PromptAttachment, Record, RecordKind, Session,
     SessionKey, ToolInfo,
 };
 pub use engine::{Capabilities, EngineId};
+pub use narrative::{
+    DelegationProvenance, DelegationTarget, NarrativeAction, NarrativeActionKind,
+    NarrativeActionStatus, NarrativeActiveAnswer, NarrativeAnswerEvent, NarrativeLocale,
+    NarrativePhase, NarrativeThinking, NarrativeUpdateEvent, SessionNarrativeSnapshot,
+    TurnNarrativeSegment,
+};
 pub use session_state::{SessionState, SessionStateFrame, StateKind, UnknownState};
 pub use state_frame::{StateChannel, StateFrame};
 pub use usage::SessionUsage;

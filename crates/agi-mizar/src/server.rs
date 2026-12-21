@@ -52,9 +52,9 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::catalog::{CatalogProjection, CatalogResult, CatalogScope, SessionCatalog};
 use crate::frames::{
-    envelope_seq, record_to_envelope, trim_page_bytes, ClientFrame, ErrorCode, Hello, ServerFrame,
-    SessionRow, SessionRowContext, WelcomeInput, HTTP_PREFIX, PAGE_BYTES_MAX, PROTOCOL_VERSION,
-    WS_PATH,
+    envelope_seq, narrative_locale_of, record_to_envelope, trim_page_bytes, ClientFrame, ErrorCode,
+    Hello, ServerFrame, SessionRow, SessionRowContext, WelcomeInput, HTTP_PREFIX, PAGE_BYTES_MAX,
+    PROTOCOL_VERSION, WS_PATH,
 };
 use crate::operation_ledger::{
     request_fingerprint, OperationKind, OperationRecord, OperationScope, OperationStatus,
@@ -1409,16 +1409,20 @@ impl MizarServer {
             });
         }
 
-        // The island. Two subscriptions, because a row starts on a session event
-        // and ends on a verdict: the tracker is the only thing that knows both,
-        // and it is also the only thing that knows the card changed, which is
-        // what keeps one turn from becoming a push per record.
+        // The island. A row starts on a session event and ends on a verdict.
+        // A narrative focus change is a third source: the same card goes out
+        // again, throttled, so the relay can ride one low-priority update
+        // instead of a push per record.
         {
             let server = Arc::clone(self);
             let mut events = server.core.subscribe();
             let mut states = server.core.subscribe_states();
+            let mut narratives = server.core.subscribe_narrative();
             tokio::spawn(async move {
                 let mut tracker = crate::activity::Tracker::default();
+                let mut focus_throttles =
+                    std::collections::HashMap::<SessionKey, agi_layout::FocusThrottle>::new();
+                let mut published_focus = std::collections::HashMap::<SessionKey, String>::new();
                 // Start with one reconciliation owed: a session may already be
                 // running when this process starts, before any SessionUpdated
                 // event has reached this loop. The first tick publishes that
@@ -1560,6 +1564,32 @@ impl MizarServer {
                                     retry = true;
                                 }
                             }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return,
+                        },
+                        narrative = narratives.recv() => match narrative {
+                            Ok(agi_layout::NarrativeEvent::Update(update)) => {
+                                let Ok(session) = update.session_id.parse::<SessionKey>() else {
+                                    continue;
+                                };
+                                let on_card = tracker
+                                    .card()
+                                    .rows
+                                    .iter()
+                                    .any(|row| row.session_id == update.session_id);
+                                if !narrative_focus_due(
+                                    &mut focus_throttles,
+                                    &mut published_focus,
+                                    &session,
+                                    &update.segment,
+                                    on_card,
+                                    activity_now(),
+                                ) {
+                                    continue;
+                                }
+                                retry = !server.publish_card(&tracker.card()).await;
+                            }
+                            Ok(_) => {}
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(_) => return,
                         },
@@ -1954,6 +1984,8 @@ impl MizarServer {
                 // old. Withholding it made iOS show "update AGI Mizar" on a
                 // current build whenever no session happened to support it.
                 capabilities.push("ios.bootstrap.v1");
+                capabilities.push("narrative.v1");
+                capabilities.push("delegation.portal.v1");
                 capabilities.push("agent.capabilities.v1");
                 capabilities.push("session.catalog.v1");
                 capabilities.push("session.settings.v1");
@@ -2024,7 +2056,14 @@ impl MizarServer {
                         Self::in_scope(effective_scope, &session.key)
                             && self.peer_owns(device, &session.key)
                     })
-                    .map(|session| session_row(session, &activity.rows, None))
+                    .map(|session| {
+                        session_row(
+                            session,
+                            &activity.rows,
+                            None,
+                            self.core.delegation_provenance(&session.key),
+                        )
+                    })
                     .collect();
                 ServerFrame::ok(id, json!({ "items": items }))
             }
@@ -2116,7 +2155,12 @@ impl MizarServer {
                         // retained token this row construction observes. A
                         // staged `session.messages` validates its own token.
                         let revision = self.core.session_history_revision(&session.key);
-                        let row = session_row(session, &activity.rows, revision);
+                        let row = session_row(
+                            session,
+                            &activity.rows,
+                            revision,
+                            self.core.delegation_provenance(&session.key),
+                        );
                         serde_json::to_value(row).ok()
                     })
                     .collect();
@@ -2215,6 +2259,33 @@ impl MizarServer {
                         Some(id),
                         ErrorCode::Internal,
                         format!("could not encode session.catalog: {error}"),
+                    ),
+                }
+            }
+
+            "session.narrative" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.narrative needs a sessionId",
+                    );
+                };
+                let listed = self
+                    .core
+                    .snapshot()
+                    .sessions
+                    .iter()
+                    .any(|session| session.key == key);
+                if !listed && !self.known_delegated_child(&key) {
+                    return ServerFrame::error(Some(id), ErrorCode::RemoteError, "UNKNOWN_SESSION");
+                }
+                match serde_json::to_value(self.core.narrative_snapshot(&key)) {
+                    Ok(value) => ServerFrame::ok(id, value),
+                    Err(error) => ServerFrame::error(
+                        Some(id),
+                        ErrorCode::Internal,
+                        format!("could not encode session.narrative: {error}"),
                     ),
                 }
             }
@@ -2410,13 +2481,20 @@ impl MizarServer {
                         if let Some(revision) = content_revision {
                             result["contentRevision"] = json!(revision);
                         }
+                        attach_narrative(&mut result, &self.core, &key);
                         ServerFrame::ok(id, result)
                     }
-                    Err(error) => ServerFrame::error(
-                        Some(id),
-                        ErrorCode::from_engine(error.code()),
-                        error.to_string(),
-                    ),
+                    Err(error) => {
+                        if error.code() == "UNKNOWN_SESSION" && self.known_delegated_child(&key) {
+                            return self
+                                .archived_messages(id, &key, before, after_seq, limit, delta);
+                        }
+                        ServerFrame::error(
+                            Some(id),
+                            ErrorCode::from_engine(error.code()),
+                            error.to_string(),
+                        )
+                    }
                 }
             }
 
@@ -3255,6 +3333,24 @@ impl MizarServer {
                     );
                 }
 
+                let provenance = match frame.payload.get("provenance") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        match serde_json::from_value::<agi_protocol::DelegationProvenance>(
+                            value.clone(),
+                        ) {
+                            Ok(provenance) => Some(provenance),
+                            Err(_) => {
+                                return ServerFrame::error(
+                                    Some(id),
+                                    ErrorCode::MalformedFrame,
+                                    "session.create provenance is not a delegation provenance",
+                                )
+                            }
+                        }
+                    }
+                };
+
                 if let Some(operation_id) = operation_id {
                     let requested_scope = match self.operation_engine_scope(scope, frame) {
                         Ok(scope) => scope,
@@ -3312,7 +3408,7 @@ impl MizarServer {
                                     "the completed session operation has an invalid session id",
                                 );
                             };
-                            self.record_peer_session(device, &key);
+                            self.remember_created(device, &key, provenance.as_ref());
                             return ServerFrame::ok(
                                 id,
                                 json!({
@@ -3422,7 +3518,7 @@ impl MizarServer {
                             {
                                 return Self::operation_error(id, error);
                             }
-                            self.record_peer_session(device, &key);
+                            self.remember_created(device, &key, provenance.as_ref());
                             ServerFrame::ok(
                                 id,
                                 json!({
@@ -3456,7 +3552,7 @@ impl MizarServer {
                     };
                     match engine.create(cwd).await {
                         Ok(key) => {
-                            self.record_peer_session(device, &key);
+                            self.remember_created(device, &key, provenance.as_ref());
                             return ServerFrame::ok(id, json!({ "sessionId": key.to_string() }));
                         }
                         Err(error) => {
@@ -5831,8 +5927,14 @@ impl MizarServer {
         // is also what prevents a second card rather than what causes one.
         let sent_at = activity_now();
         let revision = self.activity_revision.fetch_add(1, Ordering::Relaxed);
+        let mut stamped = card.clone();
+        for row in &mut stamped.rows {
+            if let Ok(key) = row.session_id.parse::<SessionKey>() {
+                row.focus = self.core.active_focus(&key);
+            }
+        }
         let mut body = crate::activity::activity_body(
-            card,
+            &stamped,
             &[],
             &self.store.host_id(),
             &self.store.host_name(),
@@ -5965,6 +6067,7 @@ impl MizarServer {
         } else {
             self.foreground_devices()
         };
+        let summary = self.core.latest_summary(session);
         let mut body = crate::activity::turn_end_body(
             title,
             session,
@@ -5973,6 +6076,7 @@ impl MizarServer {
             self.store.prefers_chinese(),
             &self.store.host_id(),
             &self.store.host_name(),
+            summary.as_deref(),
         );
         let sent_at = activity_now();
         let revision = self.activity_revision.fetch_add(1, Ordering::Relaxed);
@@ -6138,6 +6242,72 @@ impl MizarServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
     }
 
+    fn remember_created(
+        &self,
+        device: &crate::store::Device,
+        key: &SessionKey,
+        provenance: Option<&agi_protocol::DelegationProvenance>,
+    ) {
+        if let Some(provenance) = provenance {
+            self.core
+                .record_delegation_provenance(key, provenance.clone());
+        }
+        self.record_peer_session(device, key);
+    }
+
+    /// A session the host can still read after `auto_archive` took it off the list.
+    ///
+    /// Provenance is the durable identity for a phone. A peer also counts when
+    /// any ownership set still names the id, which is how a delegated child
+    /// survives the caller's restart.
+    fn known_delegated_child(&self, key: &SessionKey) -> bool {
+        if self.core.delegation_provenance(key).is_some() {
+            return true;
+        }
+        let id = key.to_string();
+        self.peer_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|sessions| sessions.contains(&id))
+    }
+
+    fn archived_messages(
+        &self,
+        id: String,
+        key: &SessionKey,
+        before: Option<i64>,
+        after_seq: Option<i64>,
+        limit: usize,
+        delta: bool,
+    ) -> ServerFrame {
+        let mut records = self.core.retained_records(key);
+        if let Some(before) = before {
+            records.retain(|record| record.seq < before);
+        }
+        if records.len() > limit {
+            let skip = records.len() - limit;
+            records = records.split_off(skip);
+        }
+        let as_of = records.last().map(|record| record.seq).unwrap_or(0);
+        let page_was_full = records.len() >= limit;
+        if let Some(position) = after_seq {
+            records.retain(|record| record.seq > position);
+        }
+        let oldest_raw = records.first().map(|record| record.seq);
+        let records_out: Vec<Value> = records.iter().filter_map(record_to_envelope).collect();
+        let mut result = json!({
+            "sessionId": key.to_string(),
+            "asOfSeq": as_of,
+            "oldestRawSeq": oldest_raw,
+            "records": records_out,
+            "hasMore": !delta && page_was_full,
+            "context": Value::Null,
+        });
+        attach_narrative(&mut result, &self.core, key);
+        ServerFrame::ok(id, result)
+    }
+
     fn record_peer_session(&self, device: &crate::store::Device, key: &SessionKey) {
         let Some(peer) = Self::peer_key(device) else {
             return;
@@ -6223,6 +6393,7 @@ fn session_row(
     session: &Session,
     activity: &[crate::activity::Row],
     content_revision: Option<String>,
+    provenance: Option<agi_protocol::DelegationProvenance>,
 ) -> SessionRow {
     SessionRow {
         session_id: session.key.to_string(),
@@ -6247,6 +6418,17 @@ fn session_row(
             percent: pressure.percent.round().clamp(0.0, 100.0) as u64,
         }),
         content_revision,
+        provenance,
+    }
+}
+
+fn attach_narrative(result: &mut Value, core: &Core, key: &SessionKey) {
+    let snapshot = core.narrative_snapshot(key);
+    result["narratives"] = serde_json::to_value(&snapshot.segments).unwrap_or_else(|_| json!([]));
+    if let Some(provenance) = snapshot.provenance {
+        if let Ok(value) = serde_json::to_value(provenance) {
+            result["provenance"] = value;
+        }
     }
 }
 
@@ -7067,6 +7249,7 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
             .await;
             return;
         }
+        apply_hello_locale(&server.core, hello.locale.as_deref());
         let _bootstrap_read = BootstrapReadSocket {
             store: Arc::clone(&server.store),
             device: device.id.clone(),
@@ -7217,6 +7400,8 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         return;
     }
 
+    apply_hello_locale(&server.core, hello.locale.as_deref());
+
     // Held until this function returns, which is when the connection is done.
     let _live = LiveSocket::open(Arc::clone(&server), device.id.clone());
 
@@ -7235,40 +7420,45 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
     // that opened it. Every per-agent answer below is filtered by it.
     let scope = MizarServer::connection_scope(&device, Some(&hello));
 
-    // The state channel: one byte per session-state change, plus a heartbeat
-    // every few seconds, scoped to the agent this phone asked for. This is what
-    // turns the phone's status pill and stream bar on at all -- before this, the
-    // channel only reached the desktop's own window.
-    let states_task = {
+    // The phone's live session stream. Binary state frames used to ride this
+    // socket; the phone now follows `narrative.update` and `narrative.answer`,
+    // still limited to the agent this connection asked for and to the sessions
+    // a peer is allowed to see. The desktop window keeps its own `ApiEvent`
+    // socket, so a narrative frame never lands there.
+    let narrative_task = {
         let out = out.clone();
         let state_server = Arc::clone(&server);
         let state_device = device.clone();
-        let mut states = server.core.subscribe_states();
+        let mut narratives = server.core.subscribe_narrative();
         tokio::spawn(async move {
             loop {
-                match states.recv().await {
-                    Ok((session, bytes)) => {
+                match narratives.recv().await {
+                    Ok(event) => {
+                        let (session_id, frame) = match event {
+                            agi_layout::NarrativeEvent::Update(update) => {
+                                let session_id = update.session_id.clone();
+                                let Ok(data) = serde_json::to_value(&*update) else {
+                                    continue;
+                                };
+                                (session_id, ServerFrame::event("narrative.update", data))
+                            }
+                            agi_layout::NarrativeEvent::Answer(answer) => {
+                                let session_id = answer.session_id.clone();
+                                let Ok(data) = serde_json::to_value(&answer) else {
+                                    continue;
+                                };
+                                (session_id, ServerFrame::event("narrative.answer", data))
+                            }
+                        };
+                        let Ok(session) = session_id.parse::<SessionKey>() else {
+                            continue;
+                        };
                         if scope.is_some_and(|engine| session.engine != engine)
                             || !state_server.peer_owns(&state_device, &session)
                         {
                             continue;
                         }
-                        let id = session.to_string();
-                        // The prefix is one byte, so an id longer than 255 would
-                        // make the phone read part of the id as the frame header.
-                        // No engine produces one today; skipping with a warning
-                        // beats sending a frame that cannot be parsed.
-                        if id.len() > 255 {
-                            tracing::warn!(
-                                "state frame for a session id longer than 255 bytes was not sent"
-                            );
-                            continue;
-                        }
-                        let mut payload = Vec::with_capacity(1 + id.len() + bytes.len());
-                        payload.push(id.len() as u8);
-                        payload.extend_from_slice(id.as_bytes());
-                        payload.extend_from_slice(&bytes);
-                        if out.send(payload).await.is_err() {
+                        if send(&out, frame).await.is_err() {
                             return;
                         }
                     }
@@ -7450,7 +7640,7 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         }
     }
 
-    states_task.abort();
+    narrative_task.abort();
     forwarder.abort();
     notifier.abort();
     drop(out);
@@ -7603,6 +7793,69 @@ fn interaction_event(event: &agi_protocol::api::ApiEvent) -> Option<ServerFrame>
         )),
         _ => None,
     }
+}
+
+/// Adopt the phone's language when the hello names one this host speaks.
+///
+/// An absent or unknown tag leaves the language already in force. A machine
+/// created before this handshake keeps the language it was built with.
+fn apply_hello_locale(core: &Core, locale: Option<&str>) {
+    if let Some(locale) = locale.and_then(narrative_locale_of) {
+        core.set_narrative_locale(locale);
+    }
+}
+
+/// Whether a narrative update should publish the live-activity card again.
+///
+/// An unchanged focus never spends the throttle. A denied throttle does not
+/// remember the focus, so a later event can try again. An ended segment, an
+/// empty focus, or a session that is not on the card publishes nothing.
+fn narrative_focus_due(
+    throttles: &mut std::collections::HashMap<SessionKey, agi_layout::FocusThrottle>,
+    published: &mut std::collections::HashMap<SessionKey, String>,
+    session: &SessionKey,
+    segment: &agi_protocol::TurnNarrativeSegment,
+    on_card: bool,
+    now_ms: i64,
+) -> bool {
+    if !on_card {
+        return false;
+    }
+    let ended = segment.ended_at.is_some()
+        || matches!(
+            segment.phase,
+            agi_protocol::NarrativePhase::Completed
+                | agi_protocol::NarrativePhase::Interrupted
+                | agi_protocol::NarrativePhase::Stalled
+        );
+    if ended {
+        return false;
+    }
+    let focus = segment.focus.trim();
+    if focus.is_empty() {
+        return false;
+    }
+    if published
+        .get(session)
+        .is_some_and(|current| current == focus)
+    {
+        return false;
+    }
+    let kind = segment
+        .items
+        .last()
+        .map(|item| item.kind)
+        .unwrap_or(agi_protocol::NarrativeActionKind::Tool);
+    let category = agi_layout::focus_category(segment.phase, kind);
+    let allowed = throttles
+        .entry(session.clone())
+        .or_default()
+        .should_request(now_ms, category);
+    if !allowed {
+        return false;
+    }
+    published.insert(session.clone(), focus.to_string());
+    true
 }
 
 /// Epoch milliseconds, for a card row's clock.
@@ -8424,5 +8677,684 @@ mod tests {
         assert!(subtitle.ends_with('…'));
         // No newline survived the cap either.
         assert!(!subtitle.contains('\n'));
+    }
+
+    use agi_engine::{Answer, Engine, EngineEvent};
+    use async_trait::async_trait;
+
+    struct Scripted {
+        next: AtomicU64,
+        sessions: Mutex<Vec<Session>>,
+        records: Mutex<std::collections::HashMap<SessionKey, Vec<agi_protocol::Record>>>,
+        archived: Mutex<std::collections::HashSet<SessionKey>>,
+        events: broadcast::Sender<EngineEvent>,
+    }
+
+    impl Scripted {
+        fn new() -> Arc<Self> {
+            let (events, _) = broadcast::channel(64);
+            Arc::new(Self {
+                next: AtomicU64::new(1),
+                sessions: Mutex::new(Vec::new()),
+                records: Mutex::new(std::collections::HashMap::new()),
+                archived: Mutex::new(std::collections::HashSet::new()),
+                events,
+            })
+        }
+
+        fn append(&self, session: SessionKey, record: agi_protocol::Record) {
+            self.records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(session.clone())
+                .or_default()
+                .push(record.clone());
+            let _ = self
+                .events
+                .send(EngineEvent::RecordAppended { session, record });
+        }
+
+        fn archive(&self, session: SessionKey) {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|item| item.key != session);
+            self.archived
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(session.clone());
+            let _ = self.events.send(EngineEvent::SessionRemoved(session));
+        }
+    }
+
+    #[async_trait]
+    impl Engine for Scripted {
+        fn id(&self) -> EngineId {
+            EngineId::Dsh
+        }
+
+        fn capabilities(&self) -> agi_protocol::Capabilities {
+            agi_protocol::Capabilities {
+                attachments: false,
+                file_preview: false,
+                fork: false,
+                archive: false,
+                activity: false,
+                balance: false,
+                models: false,
+                permissions: false,
+            }
+        }
+
+        fn status(&self) -> (bool, Option<String>) {
+            (true, None)
+        }
+
+        async fn sessions(&self) -> Result<Vec<Session>, agi_engine::EngineError> {
+            Ok(self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone())
+        }
+
+        async fn records(
+            &self,
+            session: &SessionKey,
+            limit: usize,
+            before: Option<i64>,
+        ) -> Result<Vec<agi_protocol::Record>, agi_engine::EngineError> {
+            if self
+                .archived
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(session)
+            {
+                return Err(agi_engine::EngineError::UnknownSession(session.clone()));
+            }
+            let known = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|item| item.key == *session);
+            if !known {
+                return Err(agi_engine::EngineError::UnknownSession(session.clone()));
+            }
+            let mut page = self
+                .records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(session)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(before) = before {
+                page.retain(|record| record.seq < before);
+            }
+            if page.len() > limit {
+                page = page.split_off(page.len() - limit);
+            }
+            Ok(page)
+        }
+
+        async fn prompt(
+            &self,
+            _session: &SessionKey,
+            _text: &str,
+        ) -> Result<(), agi_engine::EngineError> {
+            Ok(())
+        }
+
+        async fn cancel(&self, _session: &SessionKey) -> Result<(), agi_engine::EngineError> {
+            Ok(())
+        }
+
+        async fn answer(&self, _id: &str, _answer: Answer) -> Result<(), agi_engine::EngineError> {
+            Ok(())
+        }
+
+        async fn set_model(
+            &self,
+            _session: &SessionKey,
+            _model: &str,
+        ) -> Result<(), agi_engine::EngineError> {
+            Ok(())
+        }
+
+        async fn set_permission(
+            &self,
+            _session: &SessionKey,
+            _preset: &str,
+        ) -> Result<(), agi_engine::EngineError> {
+            Ok(())
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+            self.events.subscribe()
+        }
+
+        async fn create(&self, _cwd: Option<&str>) -> Result<SessionKey, agi_engine::EngineError> {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let key = SessionKey::new(EngineId::Dsh, format!("s{id}"));
+            self.sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Session::bare(key.clone(), 1));
+            Ok(key)
+        }
+    }
+
+    fn sample_record(seq: i64, kind: RecordKind, text: &str) -> agi_protocol::Record {
+        agi_protocol::Record {
+            seq,
+            time: seq * 1_000,
+            turn: Some(1),
+            step: None,
+            kind,
+            text: Some(text.to_string()),
+            tool: None,
+        }
+    }
+
+    fn provenance(id: &str) -> Value {
+        serde_json::to_value(agi_protocol::DelegationProvenance {
+            delegation_id: id.to_string(),
+            route: "lan".into(),
+            caller_host_id: "host-1".into(),
+            caller_host_name: "Studio".into(),
+            caller_engine: "dsh".into(),
+            caller_session_id: "dsh:parent".into(),
+            caller_title: Some("Parent".into()),
+            prompt_preview: Some("修一下".into()),
+        })
+        .unwrap()
+    }
+
+    fn ok_result(frame: ServerFrame) -> Value {
+        match frame {
+            ServerFrame::Ok { result, .. } => result,
+            other => panic!("expected ok, got {other:?}"),
+        }
+    }
+
+    async fn until(label: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !ready() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("{label}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn focus_segment(
+        phase: agi_protocol::NarrativePhase,
+        focus: &str,
+        ended: bool,
+        kind: agi_protocol::NarrativeActionKind,
+    ) -> agi_protocol::TurnNarrativeSegment {
+        agi_protocol::TurnNarrativeSegment {
+            segment_id: "seg".into(),
+            turn: Some(1),
+            anchor_seq: None,
+            phase,
+            focus: focus.into(),
+            summary: None,
+            started_at: 1,
+            ended_at: ended.then_some(2),
+            thinking: None,
+            items: vec![agi_protocol::NarrativeAction {
+                id: "a".into(),
+                kind,
+                status: agi_protocol::NarrativeActionStatus::Running,
+                present_text: focus.into(),
+                past_text: focus.into(),
+                target: None,
+                file_ext: None,
+                line_range: None,
+                added_lines: None,
+                deleted_lines: None,
+                started_at: 1,
+                ended_at: None,
+                long_running: false,
+                delegation: None,
+                children: Vec::new(),
+                needs_gloss: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_focus_only_activity_update_is_throttled_until_the_stage_or_the_clock_moves() {
+        use agi_protocol::{NarrativeActionKind, NarrativePhase};
+        let session = SessionKey::new(EngineId::Dsh, "s");
+        let mut throttles = std::collections::HashMap::new();
+        let mut published = std::collections::HashMap::new();
+        let ask =
+            |throttles: &mut std::collections::HashMap<SessionKey, agi_layout::FocusThrottle>,
+             published: &mut std::collections::HashMap<SessionKey, String>,
+             segment: &agi_protocol::TurnNarrativeSegment,
+             on_card: bool,
+             now: i64| {
+                narrative_focus_due(throttles, published, &session, segment, on_card, now)
+            };
+        let empty = focus_segment(
+            NarrativePhase::Running,
+            "",
+            false,
+            NarrativeActionKind::Read,
+        );
+        let completed = focus_segment(
+            NarrativePhase::Completed,
+            "done",
+            false,
+            NarrativeActionKind::Read,
+        );
+        let ended = focus_segment(
+            NarrativePhase::Running,
+            "reading",
+            true,
+            NarrativeActionKind::Read,
+        );
+        let off_card = focus_segment(
+            NarrativePhase::Running,
+            "reading",
+            false,
+            NarrativeActionKind::Read,
+        );
+        let reading = focus_segment(
+            NarrativePhase::Running,
+            "reading",
+            false,
+            NarrativeActionKind::Read,
+        );
+        let reading_more = focus_segment(
+            NarrativePhase::Running,
+            "reading more",
+            false,
+            NarrativeActionKind::Read,
+        );
+        let command = focus_segment(
+            NarrativePhase::Running,
+            "running a command",
+            false,
+            NarrativeActionKind::Command,
+        );
+        assert!(!ask(&mut throttles, &mut published, &empty, true, 1_000));
+        assert!(!ask(
+            &mut throttles,
+            &mut published,
+            &completed,
+            true,
+            1_000
+        ));
+        assert!(!ask(&mut throttles, &mut published, &ended, true, 1_000));
+        assert!(!ask(
+            &mut throttles,
+            &mut published,
+            &off_card,
+            false,
+            1_000
+        ));
+        assert!(ask(&mut throttles, &mut published, &reading, true, 1_000));
+        for _ in 0..6 {
+            assert!(
+                !ask(&mut throttles, &mut published, &reading, true, 1_000),
+                "an unchanged focus must not spend the throttle"
+            );
+        }
+        assert!(
+            !ask(&mut throttles, &mut published, &reading_more, true, 1_000),
+            "inside one stage the relay is not published again immediately"
+        );
+        assert_eq!(published.get(&session).map(String::as_str), Some("reading"));
+        assert!(ask(
+            &mut throttles,
+            &mut published,
+            &reading_more,
+            true,
+            9_000
+        ));
+        assert!(ask(&mut throttles, &mut published, &command, true, 9_000));
+    }
+
+    #[tokio::test]
+    async fn hello_locale_selects_the_language_of_machines_created_afterwards() {
+        assert_eq!(
+            narrative_locale_of("zh-Hans"),
+            Some(agi_protocol::NarrativeLocale::Zh)
+        );
+        assert_eq!(
+            narrative_locale_of("en-US"),
+            Some(agi_protocol::NarrativeLocale::En)
+        );
+        assert_eq!(
+            narrative_locale_of(" EN_GB "),
+            Some(agi_protocol::NarrativeLocale::En)
+        );
+        assert_eq!(narrative_locale_of("fr"), None);
+        let hello = ClientFrame::parse(r#"{"v":1,"type":"hello","token":"t","locale":"zh-Hans"}"#)
+            .unwrap()
+            .hello()
+            .unwrap();
+        assert_eq!(hello.locale.as_deref(), Some("zh-Hans"));
+
+        let engine = Scripted::new();
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.start().await;
+        apply_hello_locale(&core, Some("en-US"));
+        let english = engine.create(None).await.unwrap();
+        engine.append(
+            english.clone(),
+            sample_record(1, RecordKind::UserMessage, "fix the tests"),
+        );
+        until("english focus", || {
+            core.narrative_snapshot(&english)
+                .segments
+                .iter()
+                .any(|segment| segment.focus == "Understanding your request…")
+        })
+        .await;
+
+        apply_hello_locale(&core, Some("fr"));
+        let ignored = engine.create(None).await.unwrap();
+        engine.append(
+            ignored.clone(),
+            sample_record(1, RecordKind::UserMessage, "encore"),
+        );
+        until("unknown locale keeps english", || {
+            core.narrative_snapshot(&ignored)
+                .segments
+                .iter()
+                .any(|segment| segment.focus == "Understanding your request…")
+        })
+        .await;
+
+        apply_hello_locale(&core, Some("zh-Hans"));
+        let chinese = engine.create(None).await.unwrap();
+        engine.append(
+            chinese.clone(),
+            sample_record(1, RecordKind::UserMessage, "修一下"),
+        );
+        until("chinese focus", || {
+            core.narrative_snapshot(&chinese)
+                .segments
+                .iter()
+                .any(|segment| segment.focus == "正在理解你的请求…")
+        })
+        .await;
+        assert!(
+            core.narrative_snapshot(&english)
+                .segments
+                .iter()
+                .any(|segment| segment.focus == "Understanding your request…"),
+            "a machine built before the locale change keeps its language"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegated_session_keeps_its_narrative_after_it_leaves_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Scripted::new();
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.load_preferences(dir.path().join("preferences.json"));
+        core.set_remote_prefs(agi_core::RemotePrefs {
+            enabled: true,
+            ..agi_core::RemotePrefs::default()
+        });
+        core.start().await;
+        let store = DeviceStore::open(dir.path().join("devices.json"), "Studio").unwrap();
+        let phone = store.issue("Phone", Some("iPhone".into())).unwrap().device;
+        let peer = store
+            .issue("Peer", Some("peer:acct:dev:dsh".into()))
+            .unwrap()
+            .device;
+        let other = store
+            .issue("Other", Some("peer:acct:other:dsh".into()))
+            .unwrap()
+            .device;
+        let server = MizarServer::new(Arc::clone(&core), store, "/tmp/work");
+
+        let info = ok_result(
+            server
+                .call(
+                    &phone,
+                    None,
+                    &ClientFrame::method("h", "host.info", json!({})),
+                )
+                .await,
+        );
+        let capabilities = info["plugin"]["capabilities"].as_array().unwrap();
+        assert!(capabilities.iter().any(|item| item == "narrative.v1"));
+        assert!(capabilities
+            .iter()
+            .any(|item| item == "delegation.portal.v1"));
+
+        let malformed = server
+            .call(
+                &phone,
+                Some(EngineId::Dsh),
+                &ClientFrame::method(
+                    "bad",
+                    "session.create",
+                    json!({ "provenance": { "delegationId": "nope" } }),
+                ),
+            )
+            .await;
+        match malformed {
+            ServerFrame::Error { code, message, .. } => {
+                assert_eq!(code, "MALFORMED_FRAME");
+                assert!(message.contains("provenance"), "{message}");
+            }
+            other => panic!("malformed provenance should fail, got {other:?}"),
+        }
+
+        let created = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "c",
+                        "session.create",
+                        json!({ "provenance": provenance("phone-1") }),
+                    ),
+                )
+                .await,
+        );
+        let phone_id = created["sessionId"].as_str().unwrap().to_string();
+        let phone_key: SessionKey = phone_id.parse().unwrap();
+        assert_eq!(
+            core.delegation_provenance(&phone_key)
+                .unwrap()
+                .delegation_id,
+            "phone-1"
+        );
+        assert!(!server.peer_owns(&peer, &phone_key));
+
+        let peer_created = ok_result(
+            server
+                .call(
+                    &peer,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "p",
+                        "session.create",
+                        json!({
+                            "cwd": "/tmp/work",
+                            "provenance": provenance("peer-1"),
+                        }),
+                    ),
+                )
+                .await,
+        );
+        let peer_id = peer_created["sessionId"].as_str().unwrap().to_string();
+        let peer_key: SessionKey = peer_id.parse().unwrap();
+        assert!(server.peer_owns(&peer, &peer_key));
+        assert!(!server.peer_owns(&other, &peer_key));
+        assert_eq!(
+            core.delegation_provenance(&peer_key).unwrap().delegation_id,
+            "peer-1"
+        );
+
+        engine.append(
+            phone_key.clone(),
+            sample_record(1, RecordKind::UserMessage, "修一下"),
+        );
+        engine.append(
+            phone_key.clone(),
+            sample_record(2, RecordKind::AssistantMessage, "改好了"),
+        );
+        until("narrative segments", || {
+            !core.narrative_snapshot(&phone_key).segments.is_empty()
+        })
+        .await;
+
+        let listed = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method("list", "session.list", json!({})),
+                )
+                .await,
+        );
+        let row = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sessionId"] == phone_id)
+            .expect("the created session is listed");
+        assert_eq!(row["provenance"]["delegationId"], "phone-1");
+
+        let narrative = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "n",
+                        "session.narrative",
+                        json!({ "sessionId": phone_id }),
+                    ),
+                )
+                .await,
+        );
+        assert_eq!(narrative["sessionId"], phone_id);
+        assert!(!narrative["segments"].as_array().unwrap().is_empty());
+        assert_eq!(narrative["provenance"]["delegationId"], "phone-1");
+
+        let messages = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method("m", "session.messages", json!({ "sessionId": phone_id })),
+                )
+                .await,
+        );
+        let rendered = serde_json::to_string(&messages).unwrap();
+        assert!(rendered.contains("修一下"), "{rendered}");
+        assert!(!messages["narratives"].as_array().unwrap().is_empty());
+        assert_eq!(messages["provenance"]["delegationId"], "phone-1");
+
+        engine.archive(phone_key.clone());
+        until("session leaves the live list", || {
+            !core
+                .snapshot()
+                .sessions
+                .iter()
+                .any(|session| session.key == phone_key)
+        })
+        .await;
+
+        let archived_narrative = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "n2",
+                        "session.narrative",
+                        json!({ "sessionId": phone_id }),
+                    ),
+                )
+                .await,
+        );
+        assert!(!archived_narrative["segments"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(archived_narrative["provenance"]["delegationId"], "phone-1");
+
+        let archived_messages = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "m2",
+                        "session.messages",
+                        json!({ "sessionId": phone_id }),
+                    ),
+                )
+                .await,
+        );
+        let archived_rendered = serde_json::to_string(&archived_messages).unwrap();
+        assert!(archived_rendered.contains("修一下"), "{archived_rendered}");
+        assert!(!archived_messages["narratives"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(archived_messages["provenance"]["delegationId"], "phone-1");
+
+        let after = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method("list2", "session.list", json!({})),
+                )
+                .await,
+        );
+        assert!(after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["sessionId"] != phone_id));
+
+        let missing = server
+            .call(
+                &phone,
+                Some(EngineId::Dsh),
+                &ClientFrame::method(
+                    "gone",
+                    "session.narrative",
+                    json!({ "sessionId": "dsh:missing" }),
+                ),
+            )
+            .await;
+        match missing {
+            ServerFrame::Error { code, message, .. } => {
+                assert_eq!(code, "REMOTE_ERROR");
+                assert_eq!(message, "UNKNOWN_SESSION");
+            }
+            other => panic!("an unknown session should fail, got {other:?}"),
+        }
+        let missing_messages = server
+            .call(
+                &phone,
+                Some(EngineId::Dsh),
+                &ClientFrame::method(
+                    "gone-m",
+                    "session.messages",
+                    json!({ "sessionId": "dsh:missing" }),
+                ),
+            )
+            .await;
+        assert!(
+            matches!(missing_messages, ServerFrame::Error { .. }),
+            "a random id is still an error, got {missing_messages:?}"
+        );
     }
 }

@@ -125,10 +125,14 @@ fn usage() {
   agi-remote agents\n\
   agi-remote options --peer <id>\n\
   agi-remote delegate --peer <id> [--workspace <path>] [--permission <preset>] \\\n\
-      [--provider <id> --model <id> [--reasoning-effort <id>]] --prompt <text>\n\
+      [--provider <id> --model <id> [--reasoning-effort <id>]] \\\n\
+      [--caller-session <id>] [--caller-engine <id>] [--caller-title <text>] \\\n\
+      --prompt <text>\n\
   agi-remote local-options\n\
   agi-remote local-delegate [--workspace <path>] [--permission <preset>] \\\n\
-      [--provider <id> --model <id> [--reasoning-effort <id>]] --prompt <text>\n\
+      [--provider <id> --model <id> [--reasoning-effort <id>]] \\\n\
+      [--caller-session <id>] [--caller-engine <id>] [--caller-title <text>] \\\n\
+      --prompt <text>\n\
   agi-remote result <delegationId>\n\
   agi-remote wait <delegationId> [--timeout-ms <ms>]\n\
   agi-remote cancel <delegationId>\n\
@@ -141,6 +145,8 @@ The tool token is read from agent-tool.json beside the other Mizar state.\n\
 Install writes the MCP entry and the agi-mizar-remote skill into every agent\n\
 found here (DSH, Claude Code, Codex); restart the agent afterwards.\n\
 `local-*` drives this computer's DSH, the rest drives another computer.\n\
+Caller identity falls back to AGI_MIZAR_CALLER_SESSION_ID, AGI_MIZAR_CALLER_ENGINE\n\
+and AGI_MIZAR_CALLER_TITLE when the flags are omitted.\n\
 after installing."
     );
 }
@@ -269,7 +275,7 @@ async fn cli_delegate(args: &[String]) -> Result<()> {
     let provider = flag(args, "--provider");
     let model = flag(args, "--model");
     let reasoning_effort = flag(args, "--reasoning-effort").or_else(|| flag(args, "--effort"));
-    let value = command(json!({
+    let mut body = json!({
         "op": "remote_delegate",
         "peer": peer,
         "cwd": cwd,
@@ -278,8 +284,9 @@ async fn cli_delegate(args: &[String]) -> Result<()> {
         "model": model,
         "reasoning_effort": reasoning_effort,
         "prompt": prompt,
-    }))
-    .await?;
+    });
+    attach_caller(&mut body, &caller_parts_from_flags(args));
+    let value = command(body).await?;
     let id = value
         .get("delegation")
         .and_then(|delegation| delegation.get("id"))
@@ -301,7 +308,7 @@ async fn cli_local_delegate(args: &[String]) -> Result<()> {
         .or_else(|| flag(args, "-p"))
         .ok_or_else(|| anyhow!("--prompt is required"))?;
     let cwd = flag(args, "--workspace").or_else(|| flag(args, "--cwd"));
-    let value = command(json!({
+    let mut body = json!({
         "op": "local_delegate",
         "cwd": cwd,
         "permission": flag(args, "--permission"),
@@ -309,8 +316,9 @@ async fn cli_local_delegate(args: &[String]) -> Result<()> {
         "model": flag(args, "--model"),
         "reasoning_effort": flag(args, "--reasoning-effort").or_else(|| flag(args, "--effort")),
         "prompt": prompt,
-    }))
-    .await?;
+    });
+    attach_caller(&mut body, &caller_parts_from_flags(args));
+    let value = command(body).await?;
     let id = value
         .get("delegation")
         .and_then(|delegation| delegation.get("id"))
@@ -395,6 +403,65 @@ fn positional(args: &[String]) -> Option<String> {
 fn flag(args: &[String], name: &str) -> Option<String> {
     let index = args.iter().position(|arg| arg == name)?;
     args.get(index + 1).cloned()
+}
+
+/// Who asked for this delegation, when the process can say.
+struct CallerParts {
+    session: Option<String>,
+    engine: Option<String>,
+    title: Option<String>,
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn present(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Flags win. The `AGI_MIZAR_CALLER_*` environment is the fallback.
+fn caller_parts_from_flags(args: &[String]) -> CallerParts {
+    CallerParts {
+        session: present(flag(args, "--caller-session"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_SESSION_ID")),
+        engine: present(flag(args, "--caller-engine"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_ENGINE")),
+        title: present(flag(args, "--caller-title"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_TITLE")),
+    }
+}
+
+fn caller_parts_from_args(arguments: &Value) -> CallerParts {
+    CallerParts {
+        session: optional(arguments, "callerSession")
+            .or_else(|| optional(arguments, "caller_session"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_SESSION_ID")),
+        engine: optional(arguments, "callerEngine")
+            .or_else(|| optional(arguments, "caller_engine"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_ENGINE")),
+        title: optional(arguments, "callerTitle")
+            .or_else(|| optional(arguments, "caller_title"))
+            .or_else(|| nonempty_env("AGI_MIZAR_CALLER_TITLE")),
+    }
+}
+
+/// Snake-case fields beside the command. Absent parts are left out.
+fn attach_caller(body: &mut Value, caller: &CallerParts) {
+    if let Some(session) = &caller.session {
+        body["caller_session"] = json!(session);
+    }
+    if let Some(engine) = &caller.engine {
+        body["caller_engine"] = json!(engine);
+    }
+    if let Some(title) = &caller.title {
+        body["caller_title"] = json!(title);
+    }
 }
 
 // -------------------------------------------------------------------- MCP
@@ -512,6 +579,9 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "model id from remote_options.models" },
                     "reasoningEffort": { "type": "string", "description": "one of the selected model's efforts; omit for the model default" },
                     "description": { "type": "string", "description": "a short human-readable label" },
+                    "callerSession": { "type": "string", "description": "session id that asked; omit to let the kernel infer the running tool call" },
+                    "callerEngine": { "type": "string", "description": "engine of callerSession" },
+                    "callerTitle": { "type": "string", "description": "title of callerSession" },
                     "prompt": { "type": "string", "description": "self-contained goal, inputs, constraints, deliverable and acceptance checks" }
                 },
                 "required": ["peer", "prompt"],
@@ -597,6 +667,9 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "model id from local_options.models" },
                     "reasoningEffort": { "type": "string", "description": "one of the selected model's efforts; omit for the model default" },
                     "description": { "type": "string", "description": "a short human-readable label" },
+                    "callerSession": { "type": "string", "description": "session id that asked; omit to let the kernel infer the running tool call" },
+                    "callerEngine": { "type": "string", "description": "engine of callerSession" },
+                    "callerTitle": { "type": "string", "description": "title of callerSession" },
                     "prompt": { "type": "string", "description": "self-contained goal, inputs, constraints, deliverable and acceptance checks" }
                 },
                 "required": ["prompt"],
@@ -657,7 +730,7 @@ async fn call_tool(name: &str, arguments: &Value, host: Host) -> Result<String> 
                 .get("reasoningEffort")
                 .and_then(Value::as_str)
                 .filter(|value| !value.is_empty());
-            let value = command(json!({
+            let mut body = json!({
                 "op": "remote_delegate",
                 "peer": peer,
                 "cwd": cwd,
@@ -666,8 +739,9 @@ async fn call_tool(name: &str, arguments: &Value, host: Host) -> Result<String> 
                 "model": model,
                 "reasoning_effort": reasoning_effort,
                 "prompt": prompt,
-            }))
-            .await?;
+            });
+            attach_caller(&mut body, &caller_parts_from_args(arguments));
+            let value = command(body).await?;
             let id = value
                 .get("delegation")
                 .and_then(|delegation| delegation.get("id"))
@@ -726,7 +800,7 @@ async fn call_tool(name: &str, arguments: &Value, host: Host) -> Result<String> 
         }
         "local_delegate" => {
             let prompt = required(arguments, "prompt")?;
-            let value = command(json!({
+            let mut body = json!({
                 "op": "local_delegate",
                 "cwd": optional(arguments, "workspace"),
                 "permission": optional(arguments, "permission"),
@@ -734,8 +808,9 @@ async fn call_tool(name: &str, arguments: &Value, host: Host) -> Result<String> 
                 "model": optional(arguments, "model"),
                 "reasoning_effort": optional(arguments, "reasoningEffort"),
                 "prompt": prompt,
-            }))
-            .await?;
+            });
+            attach_caller(&mut body, &caller_parts_from_args(arguments));
+            let value = command(body).await?;
             let id = value
                 .get("delegation")
                 .and_then(|delegation| delegation.get("id"))
@@ -1132,7 +1207,10 @@ fn remove_entry(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::yaml_single_quoted;
+    use super::{
+        attach_caller, caller_parts_from_args, caller_parts_from_flags, yaml_single_quoted,
+    };
+    use serde_json::json;
 
     /// The Windows bug this guards: a `C:\Users\...` path inside double quotes
     /// is an illegal YAML escape (`\U`, `\w`), and DSH refused the whole patch.
@@ -1146,5 +1224,49 @@ mod tests {
     #[test]
     fn a_quote_in_the_path_is_doubled() {
         assert_eq!(yaml_single_quoted("a'b"), "'a''b'");
+    }
+
+    #[test]
+    fn caller_flags_and_mcp_arguments_are_forwarded_without_empty_fields() {
+        let args = vec![
+            "--caller-session".to_string(),
+            "claude:sess-12".to_string(),
+            "--caller-title".to_string(),
+            "Fix the build".to_string(),
+        ];
+        let from_flags = caller_parts_from_flags(&args);
+        assert_eq!(from_flags.session.as_deref(), Some("claude:sess-12"));
+        assert_eq!(from_flags.title.as_deref(), Some("Fix the build"));
+        let mut body = json!({ "op": "remote_delegate" });
+        attach_caller(&mut body, &from_flags);
+        assert_eq!(body["caller_session"], "claude:sess-12");
+        assert_eq!(body["caller_title"], "Fix the build");
+        if std::env::var("AGI_MIZAR_CALLER_ENGINE")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .is_none()
+        {
+            assert!(body.get("caller_engine").is_none());
+        }
+
+        let from_args = caller_parts_from_args(&json!({
+            "callerSession": "dsh:s",
+            "caller_engine": "dsh"
+        }));
+        assert_eq!(from_args.session.as_deref(), Some("dsh:s"));
+        assert_eq!(from_args.engine.as_deref(), Some("dsh"));
+        let mut local = json!({ "op": "local_delegate" });
+        attach_caller(
+            &mut local,
+            &super::CallerParts {
+                session: Some("dsh:s".to_string()),
+                engine: None,
+                title: None,
+            },
+        );
+        assert_eq!(local["caller_session"], "dsh:s");
+        assert!(local.get("caller_engine").is_none());
+        assert!(local.get("caller_title").is_none());
     }
 }

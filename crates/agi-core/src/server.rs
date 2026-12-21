@@ -301,8 +301,24 @@ async fn state_handler(State(app): State<AppState>, headers: HeaderMap) -> Respo
 async fn command_handler(
     State(app): State<AppState>,
     headers: HeaderMap,
-    Json(command): Json<Command>,
+    Json(payload): Json<Value>,
 ) -> Response {
+    let command = match serde_json::from_value::<Command>(payload.clone()) {
+        Ok(command) => command,
+        Err(_) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "MALFORMED_FRAME",
+                        "message": "the command could not be read"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
     let ui = authorized(&headers, &app.api_token);
     let tool = authorized(&headers, &app.tool_token);
     if !ui && !tool {
@@ -313,7 +329,11 @@ async fn command_handler(
     if tool && !ui && !command.is_remote() {
         return forbidden("the tool token may only call Remote commands");
     }
-    Json(app.core.dispatch(command).await).into_response()
+    // Caller fields are not on the command enum. They travel beside it so an
+    // older kernel still accepts the body, and this one can name the session
+    // that asked.
+    let caller = crate::CallerHint::from_command_payload(&payload);
+    Json(app.core.dispatch_with_caller(command, caller).await).into_response()
 }
 
 /// The DSH card's read-only view of Computer Use.

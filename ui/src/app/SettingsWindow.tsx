@@ -165,7 +165,7 @@ export function SettingsWindow() {
               aria-controls={`settings-panel-${item.id}`}
               onClick={() => selectTab(item.id)}
               className={cn(
-                'flex h-14 w-[76px] shrink-0 flex-col items-center justify-center gap-1 rounded-lg text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                'flex h-14 min-w-[76px] shrink-0 flex-col items-center justify-center gap-1 rounded-lg px-1.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 selected
                   ? 'bg-accent text-foreground'
                   : 'text-muted-foreground hover:bg-accent/60 hover:text-foreground',
@@ -177,7 +177,7 @@ export function SettingsWindow() {
                 aria-hidden
                 className={selected ? 'text-primary' : undefined}
               />
-              {item.label}
+              <span className="whitespace-nowrap">{item.label}</span>
             </button>
           )
         })}
@@ -219,7 +219,9 @@ export function SettingsWindow() {
               onRemoveDevice={removeDevice}
             />
           ) : null}
-          {tab === 'approval' ? <ApprovalModelTab model={snapshot?.model ?? null} /> : null}
+          {tab === 'approval' ? (
+            <ApprovalModelTab model={snapshot?.model ?? null} narrator={snapshot?.narrator ?? null} />
+          ) : null}
           {tab === 'appearance' ? <AppearanceTab theme={theme} onThemeChange={chooseTheme} /> : null}
           {tab === 'startup' ? <StartupTab platform={platformOf(snapshot?.platform)} /> : null}
           {tab === 'privacy' ? <PrivacyTab dataset={dataset} /> : null}

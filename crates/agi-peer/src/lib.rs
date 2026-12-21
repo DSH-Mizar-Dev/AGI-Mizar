@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agi_protocol::DelegationProvenance;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -373,10 +374,19 @@ impl PeerClient {
 
     /// Start a DSH session on the peer.
     pub async fn create_session(&self, cwd: Option<&str>) -> Result<String, PeerError> {
-        let payload = match cwd {
-            Some(cwd) if !cwd.trim().is_empty() => json!({ "cwd": cwd }),
-            _ => json!({}),
-        };
+        self.create_session_with_provenance(cwd, None).await
+    }
+
+    /// Start a DSH session and tell the peer where the delegation came from.
+    ///
+    /// `provenance` is omitted from the payload when it is absent, so callers
+    /// that predate bidirectional provenance still send `{cwd}` or `{}`.
+    pub async fn create_session_with_provenance(
+        &self,
+        cwd: Option<&str>,
+        provenance: Option<&DelegationProvenance>,
+    ) -> Result<String, PeerError> {
+        let payload = session_create_payload(cwd, provenance).map_err(PeerError::Other)?;
         let answer = self.request("session.create", payload).await?;
         answer
             .get("sessionId")
@@ -726,6 +736,22 @@ fn final_text_for_turn(records: &[Value], turn: u32) -> Option<String> {
     found
 }
 
+/// `session.create` body. Provenance is attached only when the caller has one.
+fn session_create_payload(
+    cwd: Option<&str>,
+    provenance: Option<&DelegationProvenance>,
+) -> Result<Value, String> {
+    let mut payload = match cwd {
+        Some(cwd) if !cwd.trim().is_empty() => json!({ "cwd": cwd }),
+        _ => json!({}),
+    };
+    if let Some(provenance) = provenance {
+        payload["provenance"] = serde_json::to_value(provenance)
+            .map_err(|error| format!("could not encode provenance: {error}"))?;
+    }
+    Ok(payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +826,30 @@ mod tests {
         let text = format!("{credentials:?}");
         assert!(!text.contains("account-secret"));
         assert!(!text.contains("peer-secret"));
+    }
+
+    #[test]
+    fn session_create_attaches_provenance_only_when_one_was_given() {
+        assert_eq!(session_create_payload(None, None).unwrap(), json!({}));
+        assert_eq!(session_create_payload(Some("  "), None).unwrap(), json!({}));
+        assert_eq!(
+            session_create_payload(Some("/work"), None).unwrap(),
+            json!({ "cwd": "/work" })
+        );
+        let provenance = DelegationProvenance {
+            delegation_id: "d1".into(),
+            route: "wan".into(),
+            caller_host_id: "host".into(),
+            caller_host_name: "Mac".into(),
+            caller_engine: "claude".into(),
+            caller_session_id: "claude:sess-12".into(),
+            caller_title: Some("Fix the build".into()),
+            prompt_preview: Some("do it".into()),
+        };
+        let payload = session_create_payload(Some("/work"), Some(&provenance)).unwrap();
+        assert_eq!(payload["cwd"], "/work");
+        assert_eq!(payload["provenance"]["delegationId"], "d1");
+        assert_eq!(payload["provenance"]["callerSessionId"], "claude:sess-12");
+        assert_eq!(payload["provenance"]["callerEngine"], "claude");
     }
 }

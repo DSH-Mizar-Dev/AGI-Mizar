@@ -52,6 +52,13 @@ pub struct StateSnapshot {
     pub dsh_plugin: DshPluginView,
     /// The built-in tools this build ships, as the toolbox lists them.
     pub tools: Vec<ToolView>,
+    /// Which narrative judge this install uses.
+    ///
+    /// Missing on a snapshot written before the switch, which is the local
+    /// Mizarllm tier with no cloud endpoint. The cloud key itself never
+    /// travels here — only whether one is stored.
+    #[serde(default)]
+    pub narrator: NarratorPrefs,
 }
 
 /// One row in the toolbox.
@@ -499,6 +506,48 @@ pub struct UsageOverview {
     pub days: Vec<UsageDay>,
 }
 
+/// Which model writes the macro status line.
+///
+/// `Mizarllm` and `MizarllmLite` are local `llama-server` sidecars. `Cloud` is
+/// any OpenAI-compatible endpoint. A tier that is not ready falls back to the
+/// rule narrator; the wire shape does not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NarratorTier {
+    #[default]
+    Mizarllm,
+    MizarllmLite,
+    Cloud,
+}
+
+/// The narrative-judge choice a window is allowed to see.
+///
+/// The cloud API key is not a field. [`Command::SetNarratorPrefs`] carries a
+/// new key in, and this view only reports [`Self::cloud_api_key_set`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarratorPrefs {
+    #[serde(default)]
+    pub tier: NarratorTier,
+    #[serde(default)]
+    pub cloud_endpoint: String,
+    #[serde(default)]
+    pub cloud_model: String,
+    #[serde(default)]
+    pub cloud_api_key_set: bool,
+}
+
+impl Default for NarratorPrefs {
+    fn default() -> Self {
+        Self {
+            tier: NarratorTier::Mizarllm,
+            cloud_endpoint: String::new(),
+            cloud_model: String::new(),
+            cloud_api_key_set: false,
+        }
+    }
+}
+
 /// One command from a client.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -847,6 +896,22 @@ pub enum Command {
 
     /// Liveness probe, used by the shell before it shows a window.
     Ping,
+
+    /// Choose the narrative judge.
+    ///
+    /// `cloud_api_key` is `None` to keep the stored key, `Some("")` to clear
+    /// it, and `Some(value)` to replace it. The plaintext key is not echoed
+    /// back on [`NarratorPrefs`] or any snapshot event.
+    SetNarratorPrefs {
+        #[serde(default)]
+        tier: NarratorTier,
+        #[serde(default)]
+        cloud_endpoint: Option<String>,
+        #[serde(default)]
+        cloud_model: Option<String>,
+        #[serde(default)]
+        cloud_api_key: Option<String>,
+    },
 }
 
 impl Command {
@@ -992,6 +1057,8 @@ pub enum ApiEvent {
     DshPluginChanged { plugin: DshPluginView },
     /// Something the operator should see but that is not an error.
     Notice { level: String, message: String },
+    /// The narrative-judge preference changed. Carries the view, never the key.
+    NarratorPrefsChanged { narrator: NarratorPrefs },
 }
 
 #[cfg(test)]
@@ -1362,5 +1429,88 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(command, Command::DshPluginUpdate));
+    }
+
+    #[test]
+    fn narrator_prefs_default_to_local_mizarllm_and_never_carry_the_key() {
+        let bare: Command = serde_json::from_value(serde_json::json!({
+            "op": "set_narrator_prefs"
+        }))
+        .unwrap();
+        assert!(matches!(
+            bare,
+            Command::SetNarratorPrefs {
+                tier: NarratorTier::Mizarllm,
+                cloud_endpoint: None,
+                cloud_model: None,
+                cloud_api_key: None,
+            }
+        ));
+        assert!(!bare.is_remote());
+        assert!(!bare.needs_account());
+
+        let cleared: Command = serde_json::from_value(serde_json::json!({
+            "op": "set_narrator_prefs",
+            "tier": "cloud",
+            "cloud_endpoint": "https://example.com/v1",
+            "cloud_model": "gpt-4.1-mini",
+            "cloud_api_key": ""
+        }))
+        .unwrap();
+        assert!(matches!(
+            cleared,
+            Command::SetNarratorPrefs {
+                tier: NarratorTier::Cloud,
+                cloud_api_key: Some(ref key),
+                ..
+            } if key.is_empty()
+        ));
+
+        let lite: NarratorTier = serde_json::from_str("\"mizarllm_lite\"").unwrap();
+        assert_eq!(lite, NarratorTier::MizarllmLite);
+        assert_eq!(NarratorPrefs::default().tier, NarratorTier::Mizarllm);
+
+        let view = NarratorPrefs {
+            tier: NarratorTier::Cloud,
+            cloud_endpoint: "https://example.com/v1".into(),
+            cloud_model: "gpt-4.1-mini".into(),
+            cloud_api_key_set: true,
+        };
+        let event =
+            serde_json::to_value(ApiEvent::NarratorPrefsChanged { narrator: view }).unwrap();
+        assert_eq!(event["type"], "narrator_prefs_changed");
+        let narrator = &event["narrator"];
+        assert_eq!(narrator["tier"], "cloud");
+        assert_eq!(narrator["cloudEndpoint"], "https://example.com/v1");
+        assert_eq!(narrator["cloudModel"], "gpt-4.1-mini");
+        assert_eq!(narrator["cloudApiKeySet"], true);
+        assert!(narrator.get("cloud_api_key").is_none());
+        assert!(narrator.get("cloudApiKey").is_none());
+        assert!(narrator.get("apiKey").is_none());
+
+        let snapshot = serde_json::to_value(StateSnapshot {
+            version: "0.0.0".into(),
+            platform: "macos".into(),
+            theme: "system".into(),
+            engines: vec![],
+            sessions: vec![],
+            interactions: vec![],
+            onboarding: OnboardingView::default(),
+            model: ModelView::default(),
+            devices: vec![],
+            dataset: DatasetView::default(),
+            server: ServerView::default(),
+            dsh_plugin: DshPluginView::default(),
+            tools: vec![],
+            narrator: NarratorPrefs::default(),
+        })
+        .unwrap();
+        assert_eq!(snapshot["narrator"]["tier"], "mizarllm");
+        assert_eq!(snapshot["narrator"]["cloudApiKeySet"], false);
+        assert!(snapshot["narrator"].get("cloudApiKey").is_none());
+
+        // An old prefs object without the cloud fields is still the local tier.
+        let old: NarratorPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, NarratorPrefs::default());
     }
 }

@@ -1060,6 +1060,20 @@ impl ModelService {
         Ok(())
     }
 
+    /// Base URL of a sidecar that is already answering.
+    ///
+    /// This does not start one. [`Self::ensure_endpoint`] is the call that
+    /// does. The narrative judge uses this to decide whether a local tier is
+    /// ready; an idle desktop stays on the rule narrator.
+    pub fn runtime_endpoint(&self) -> Option<String> {
+        let view = self.runtime.view();
+        if view.state == "ready" {
+            view.port.map(|port| format!("http://127.0.0.1:{port}"))
+        } else {
+            None
+        }
+    }
+
     /// The loopback endpoint the judge should call, starting the sidecar if it
     /// is not up yet.
     ///

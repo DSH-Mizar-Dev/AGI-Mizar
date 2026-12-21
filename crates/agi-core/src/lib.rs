@@ -15,10 +15,11 @@
 //!
 //! ### What is deliberately not here
 //!
-//! No session persistence. The kernel is a live view of what the engines report;
-//! the session logs are the engines' own durable record, and a second copy would
-//! be a second truth. The one exception is the window's own preferences — a
-//! theme name — which belongs to this app rather than to any engine.
+//! No full session-log persistence. The kernel is a live view of what the
+//! engines report; the session logs are the engines' own durable record, and a
+//! second copy would be a second truth. The exceptions belong to this app: the
+//! window's preferences, the narrative-judge settings, and the light narrative
+//! snapshots (wording and delegation provenance, never raw tool output).
 
 // Tests sit next to the code they exercise, which occasionally puts a helper
 // below a `mod tests`; clippy's default order is not this file's order.
@@ -40,6 +41,9 @@ pub mod developer;
 pub mod endpoint;
 pub mod local_agent;
 pub mod models;
+mod narrative_hub;
+pub mod narrative_store;
+pub mod narrator_prefs;
 pub mod peer;
 pub mod plugin;
 pub mod relay_probe;
@@ -696,6 +700,12 @@ pub struct Core {
     computer_use_confirm: RwLock<Option<tools::ComputerUseConfirmHook>>,
     /// Why the last enable attempt fell back to off, shown on the toolbox row.
     computer_use_last_error: RwLock<Option<String>>,
+    /// Three-tier narrative judge settings. The cloud key stays in that file.
+    narrator_prefs: narrator_prefs::NarratorPrefsStore,
+    /// Per-session narrative snapshots and delegation provenance.
+    narrative_store: Arc<narrative_store::NarrativeStore>,
+    /// Live narrative machines. The phone reads this channel, not state frames.
+    narrative: Arc<narrative_hub::NarrativeHub>,
 }
 
 /// How long a desktop may sit with no phone attached before the judge is let go.
@@ -708,6 +718,56 @@ pub const PHONE_IDLE_RELEASE: Duration = Duration::from_secs(300);
 
 /// The refusal every account-shaped command answers on a self-hosted relay.
 const ACCOUNTS_OFF: &str = "this server is self-hosted; accounts are off";
+
+/// Who asked for a delegation, when the caller can say.
+///
+/// Explicit fields win. The environment is the fallback for a tool process
+/// that was not given flags. A running session with a tool still in flight is
+/// the last resort, filled in by [`Core::resolve_caller`].
+#[derive(Debug, Clone, Default)]
+pub struct CallerHint {
+    pub session_id: Option<String>,
+    pub engine: Option<String>,
+    pub title: Option<String>,
+}
+
+impl CallerHint {
+    /// `caller_session` / `callerSession` and the engine and title beside them.
+    pub fn from_command_payload(payload: &Value) -> Self {
+        Self {
+            session_id: payload_string(payload, &["caller_session", "callerSession"]),
+            engine: payload_string(payload, &["caller_engine", "callerEngine"]),
+            title: payload_string(payload, &["caller_title", "callerTitle"]),
+        }
+    }
+
+    /// `AGI_MIZAR_CALLER_SESSION_ID`, `AGI_MIZAR_CALLER_ENGINE`, `AGI_MIZAR_CALLER_TITLE`.
+    pub fn from_env() -> Self {
+        Self {
+            session_id: env_text("AGI_MIZAR_CALLER_SESSION_ID"),
+            engine: env_text("AGI_MIZAR_CALLER_ENGINE"),
+            title: env_text("AGI_MIZAR_CALLER_TITLE"),
+        }
+    }
+}
+
+fn payload_string(payload: &Value, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        payload
+            .get(*name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn env_text(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
 
 impl Core {
     /// Build a kernel over the given engines.
@@ -738,6 +798,8 @@ impl Core {
         // this process owns. `phone_attached` installs it, `release_judge_if_idle`
         // lets it go.
         let manifest = layout_from(&model_service);
+        let narrative_store = Arc::new(narrative_store::NarrativeStore::new());
+        let narrative = narrative_hub::NarrativeHub::new(Arc::clone(&narrative_store));
         let core = Arc::new(Self {
             engines,
             store: RwLock::new(Store::default()),
@@ -786,7 +848,17 @@ impl Core {
             computer_use_teardown: RwLock::new(None),
             computer_use_confirm: RwLock::new(None),
             computer_use_last_error: RwLock::new(None),
+            narrator_prefs: narrator_prefs::NarratorPrefsStore::new(),
+            narrative_store,
+            narrative: Arc::clone(&narrative),
         });
+        narrative.bind_owner(Arc::downgrade(&core));
+        {
+            let hub = Arc::clone(&narrative);
+            core.remote.set_portal_sink(Arc::new(move |update| {
+                hub.on_portal(update);
+            }));
+        }
         // Agent interconnect's local half: the DSH this kernel hosts, attached
         // as a delegation target. It resolves the engine per call, so an agent
         // discovered after launch is picked up without a second registration.
@@ -1046,9 +1118,103 @@ impl Core {
         *self
             .preferences_path
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.clone());
         self.remote
             .set_auto_archive(self.remote_prefs().auto_archive);
+        if let Some(dir) = path.parent() {
+            self.narrator_prefs.bind(dir.join("narrator-prefs.json"));
+            self.narrative_store.bind(dir.join("narratives"));
+        }
+    }
+
+    /// The narrative-judge settings, including the builder Desktop-D3B calls.
+    pub fn narrator_prefs(&self) -> &narrator_prefs::NarratorPrefsStore {
+        &self.narrator_prefs
+    }
+
+    /// Narrative snapshots and delegation provenance for one install.
+    pub fn narrative_store(&self) -> &narrative_store::NarrativeStore {
+        &self.narrative_store
+    }
+
+    /// Base URL of a sidecar that is already answering, without starting one.
+    pub fn narrator_sidecar_endpoint(&self) -> Option<String> {
+        self.model_service.runtime_endpoint()
+    }
+
+    /// Where a caller hears that a delegation learned, or archived, its target.
+    ///
+    /// The narrative hub stays on the chain: replacing the sink must not stop
+    /// the caller's process row from learning the target session.
+    pub fn set_delegation_portal_sink(&self, sink: remote::PortalSink) {
+        let hub = Arc::clone(&self.narrative);
+        self.remote.set_portal_sink(Arc::new(move |update| {
+            hub.on_portal(update);
+            sink(update);
+        }));
+    }
+
+    /// Live narrative updates and answers for the phone.
+    pub fn subscribe_narrative(&self) -> broadcast::Receiver<agi_layout::NarrativeEvent> {
+        self.narrative.subscribe()
+    }
+
+    /// The narrative snapshot for one session, including a restored history.
+    pub fn narrative_snapshot(
+        &self,
+        session: &SessionKey,
+    ) -> agi_protocol::SessionNarrativeSnapshot {
+        self.narrative.snapshot(session)
+    }
+
+    /// The open segment's macro line, when it has one.
+    pub fn active_focus(&self, session: &SessionKey) -> Option<String> {
+        self.narrative.active_focus(session)
+    }
+
+    /// The newest past-tense turn summary.
+    pub fn latest_summary(&self, session: &SessionKey) -> Option<String> {
+        self.narrative.latest_summary(session)
+    }
+
+    /// The language new narrative machines speak. Machines already running keep
+    /// the language they were created with.
+    pub fn set_narrative_locale(&self, locale: agi_protocol::NarrativeLocale) {
+        self.narrative.set_locale(locale);
+    }
+
+    /// Remember where a session was delegated from, and keep it across restarts.
+    pub fn record_delegation_provenance(
+        &self,
+        session: &SessionKey,
+        provenance: agi_protocol::DelegationProvenance,
+    ) {
+        self.narrative.record_provenance(session, provenance);
+    }
+
+    /// Where `session` was delegated from, when this install knows.
+    pub fn delegation_provenance(
+        &self,
+        session: &SessionKey,
+    ) -> Option<agi_protocol::DelegationProvenance> {
+        self.narrative.provenance(session)
+    }
+
+    /// Records still readable after a delegated child left the live list.
+    ///
+    /// The live bucket wins while the session is still aggregated. After
+    /// `SessionRemoved` the hub keeps the copy for a session that has provenance.
+    pub fn retained_records(&self, session: &SessionKey) -> Vec<Record> {
+        let live: Vec<Record> = self
+            .store_read()
+            .records
+            .get(session)
+            .map(|records| records.iter().cloned().collect())
+            .unwrap_or_default();
+        if !live.is_empty() {
+            return live;
+        }
+        self.narrative.archived_records(session)
     }
 
     /// Read the account file and point the service at it.
@@ -2445,12 +2611,78 @@ impl Core {
     /// tool-switch command acknowledges.
     #[cfg(target_os = "macos")]
     pub async fn start_computer_use_host(
-        &self,
+        self: &Arc<Self>,
         options: computer_use::StartOptions,
     ) -> Result<computer_use::RuntimeInfo, computer_use::ComputerUseStartError> {
-        self.computer_use
+        let info = self
+            .computer_use
             .start_if(options, || self.preferences_tool_prefs().computer_use)
-            .await
+            .await?;
+        self.spawn_computer_use_watch();
+        Ok(info)
+    }
+
+    /// Watch the broker the host already started. Frame events stay on the
+    /// preview path; a tool or approval edge is what the narrative row needs.
+    #[cfg(target_os = "macos")]
+    fn spawn_computer_use_watch(self: &Arc<Self>) {
+        if let Some(previous) = self.narrative.take_computer_watch() {
+            previous.abort();
+        }
+        let Ok(mut subscription) = self.computer_use.subscribe() else {
+            return;
+        };
+        let core = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                match subscription.recv().await {
+                    Ok(event) => {
+                        let interesting = matches!(
+                            event.event,
+                            agi_computer_use::protocol::BridgeEventKind::ToolProgress { .. }
+                                | agi_computer_use::protocol::BridgeEventKind::ToolCompleted { .. }
+                                | agi_computer_use::protocol::BridgeEventKind::ApprovalRequested { .. }
+                        );
+                        if interesting {
+                            core.note_computer_use_activity();
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        self.narrative.set_computer_watch(handle);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn note_computer_use_activity(&self) {
+        let Ok(Some(snapshot)) = self.computer_use.activity_snapshot() else {
+            return;
+        };
+        for activity in snapshot.activities {
+            let session = activity.identity.session_id.parse().unwrap_or_else(|_| {
+                SessionKey::new(EngineId::Dsh, activity.identity.session_id.clone())
+            });
+            let app = activity
+                .app_bundle_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| activity.tool.clone());
+            let summary = activity
+                .message
+                .clone()
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| activity.tool.clone());
+            let done = matches!(
+                activity.phase,
+                agi_computer_use::DshCallPhase::Completed
+                    | agi_computer_use::DshCallPhase::Failed
+                    | agi_computer_use::DshCallPhase::Takeover
+            );
+            let failed = activity.phase == agi_computer_use::DshCallPhase::Failed;
+            self.narrative
+                .on_computer_use(&session, &app, &summary, done, failed);
+        }
     }
 
     /// Revoke the host this Core owns and wait for the broker to shut down.
@@ -2823,10 +3055,17 @@ impl Core {
                 }
             }
             EngineEvent::SessionRemoved(key) => {
+                let retain = self.narrative.retains(&key);
                 {
                     let mut store = self.store_write();
                     store.sessions.remove(&key);
-                    store.records.remove(&key);
+                    if retain {
+                        if let Some(records) = store.records.remove(&key) {
+                            self.narrative.archive_records(&key, records);
+                        }
+                    } else {
+                        store.records.remove(&key);
+                    }
                     store.history_revisions.remove(&key);
                 }
                 self.bridged_turns
@@ -2885,7 +3124,7 @@ impl Core {
                     }
                     RetainedRecord::NewBody | RetainedRecord::ForwardAppend => {
                         self.advance(&session, &record);
-                        if let Some((slice, turn)) = turn_slice {
+                        let narrative_facts = if let Some((slice, turn)) = turn_slice {
                             // Structure settles the turn immediately, so a session never
                             // stays stuck in "thinking" when no model is configured. A
                             // model verdict can correct it a moment later; an agreeing
@@ -2894,7 +3133,12 @@ impl Core {
                             self.capture_dataset_turn(&session, &facts, &slice);
                             self.settle(&session, &facts, None);
                             self.judge_turn(session.clone(), turn, slice);
-                        }
+                            Some(facts)
+                        } else {
+                            None
+                        };
+                        self.narrative
+                            .on_record(&session, &record, narrative_facts.as_ref());
                         self.publish(ApiEvent::RecordAppended { session, record });
                     }
                 }
@@ -2909,13 +3153,28 @@ impl Core {
                         .interactions
                         .insert(interaction.id.clone(), interaction.clone());
                 }
+                if let Some(session) = interaction.session.clone() {
+                    self.narrative.on_interaction_requested(
+                        &session,
+                        interaction.kind,
+                        interaction.detail.as_deref(),
+                    );
+                }
                 self.publish(ApiEvent::InteractionRequested { interaction });
             }
             EngineEvent::InteractionResolved { id } => {
+                let session = self
+                    .store_read()
+                    .interactions
+                    .get(&id)
+                    .and_then(|interaction| interaction.session.clone());
                 {
                     let mut store = self.store_write();
                     store.interactions.remove(&id);
                     store.interaction_engine.remove(&id);
+                }
+                if let Some(session) = session {
+                    self.narrative.on_interaction_resolved(&session);
                 }
                 self.publish(ApiEvent::InteractionResolved { id });
             }
@@ -3038,6 +3297,7 @@ impl Core {
             server: self.server_view(),
             dsh_plugin: self.dsh_plugin_view(),
             tools: tools::views(self),
+            narrator: self.narrator_prefs.view(),
         }
     }
 
@@ -3582,8 +3842,145 @@ impl Core {
         }))
     }
 
+    /// The launch for a new delegation, with the caller filled in.
+    fn delegation_launch(
+        &self,
+        cwd: Option<String>,
+        permission: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        caller: &CallerHint,
+    ) -> remote::RemoteLaunch {
+        self.remember_delegation_host();
+        let caller = self.resolve_caller(caller.clone());
+        remote::RemoteLaunch {
+            cwd,
+            permission,
+            provider,
+            model,
+            reasoning_effort,
+            caller_session_id: caller.session_id,
+            caller_engine: caller.engine,
+            caller_title: caller.title,
+        }
+    }
+
+    /// A follow-up keeps the caller recorded on the delegation it continues.
+    fn continued_launch(
+        &self,
+        record: &remote::Delegation,
+        cwd: Option<String>,
+    ) -> remote::RemoteLaunch {
+        self.remember_delegation_host();
+        let caller = if record.caller_session_id.is_some() {
+            CallerHint {
+                session_id: record.caller_session_id.clone(),
+                engine: record.caller_engine.clone(),
+                title: record.caller_title.clone(),
+            }
+        } else {
+            self.resolve_caller(CallerHint::default())
+        };
+        remote::RemoteLaunch {
+            cwd,
+            caller_session_id: caller.session_id,
+            caller_engine: caller.engine,
+            caller_title: caller.title,
+            ..remote::RemoteLaunch::default()
+        }
+    }
+
+    fn remember_delegation_host(&self) {
+        self.remote.remember_host(
+            self.account.device_id().unwrap_or_default(),
+            agi_platform::host_name(),
+        );
+    }
+
+    /// Explicit hint, then the process environment, then a running tool call.
+    fn resolve_caller(&self, explicit: CallerHint) -> CallerHint {
+        let from_env = CallerHint::from_env();
+        let inferred = self.infer_running_tool_caller();
+        let mut hint = CallerHint {
+            session_id: explicit.session_id.or(from_env.session_id).or_else(|| {
+                inferred
+                    .as_ref()
+                    .and_then(|caller| caller.session_id.clone())
+            }),
+            engine: explicit
+                .engine
+                .or(from_env.engine)
+                .or_else(|| inferred.as_ref().and_then(|caller| caller.engine.clone())),
+            title: explicit
+                .title
+                .or(from_env.title)
+                .or_else(|| inferred.as_ref().and_then(|caller| caller.title.clone())),
+        };
+        if hint.engine.is_none() {
+            if let Some(session) = hint.session_id.as_deref() {
+                if let Ok(key) = session.parse::<SessionKey>() {
+                    hint.engine = Some(key.engine.as_str().to_string());
+                }
+            }
+        }
+        if hint.title.is_none() {
+            if let Some(session) = hint.session_id.as_deref() {
+                if let Ok(key) = session.parse::<SessionKey>() {
+                    let store = self.store_read();
+                    hint.title = store
+                        .sessions
+                        .get(&key)
+                        .and_then(|found| found.title.clone());
+                }
+            }
+        }
+        hint
+    }
+
+    /// The newest running session that still has a tool call without a result.
+    fn infer_running_tool_caller(&self) -> Option<CallerHint> {
+        let store = self.store_read();
+        let mut best: Option<&Session> = None;
+        for session in store.sessions.values() {
+            if !session.running {
+                continue;
+            }
+            let Some(records) = store.records.get(&session.key) else {
+                continue;
+            };
+            if !tool_in_flight(records) {
+                continue;
+            }
+            best = Some(match best {
+                Some(current) if current.updated_at >= session.updated_at => current,
+                _ => session,
+            });
+        }
+        best.map(|session| CallerHint {
+            session_id: Some(session.key.to_string()),
+            engine: Some(session.key.engine.as_str().to_string()),
+            title: session.title.clone(),
+        })
+    }
+
     /// Run one command.
     pub async fn dispatch(&self, command: Command) -> CommandResponse {
+        self.dispatch_with_caller(command, CallerHint::default())
+            .await
+    }
+
+    /// [`Self::dispatch`] with an explicit caller for `remote_delegate` / `local_delegate`.
+    ///
+    /// The HTTP server fills `caller` from the command body. Flags and the
+    /// `AGI_MIZAR_CALLER_*` environment are already resolved by the time they
+    /// arrive here; an empty hint still checks that environment, then the
+    /// session that is running a tool right now.
+    pub async fn dispatch_with_caller(
+        &self,
+        command: Command,
+        caller: CallerHint,
+    ) -> CommandResponse {
         if command.needs_account() && !self.accounts_enabled() {
             return CommandResponse::error("ACCOUNTS_DISABLED", ACCOUNTS_OFF);
         }
@@ -3820,13 +4217,14 @@ impl Core {
                                     device_id: lan.device_id,
                                     name: lan.name,
                                 };
-                                let launch = remote::RemoteLaunch {
-                                    cwd: cwd.clone(),
-                                    permission: permission.clone(),
-                                    provider: provider.clone(),
-                                    model: model.clone(),
-                                    reasoning_effort: reasoning_effort.clone(),
-                                };
+                                let launch = self.delegation_launch(
+                                    cwd.clone(),
+                                    permission.clone(),
+                                    provider.clone(),
+                                    model.clone(),
+                                    reasoning_effort.clone(),
+                                    &caller,
+                                );
                                 if let Ok(record) = self.remote.start_lan_with_options(
                                     reference,
                                     address,
@@ -3861,13 +4259,14 @@ impl Core {
                     device_id: target.device_id,
                     name: target.name,
                 };
-                let launch = remote::RemoteLaunch {
+                let launch = self.delegation_launch(
                     cwd,
                     permission,
                     provider,
                     model,
                     reasoning_effort,
-                };
+                    &caller,
+                );
                 match self
                     .remote
                     .start_with_options(reference, credentials, launch, prompt)
@@ -3988,10 +4387,7 @@ impl Core {
                 let cwd = record.cwd.clone();
                 let started = if record.route == remote::ROUTE_LOCAL {
                     self.remote.start_local(
-                        remote::RemoteLaunch {
-                            cwd,
-                            ..remote::RemoteLaunch::default()
-                        },
+                        self.continued_launch(&record, cwd),
                         message,
                         Some(session),
                     )
@@ -4010,7 +4406,7 @@ impl Core {
                         reference,
                         address,
                         credentials,
-                        cwd,
+                        self.continued_launch(&record, cwd),
                         message,
                         session,
                     )
@@ -4032,8 +4428,13 @@ impl Core {
                         Ok(credentials) => credentials,
                         Err((code, message)) => return CommandResponse::error(code, message),
                     };
-                    self.remote
-                        .start_with_session(reference, credentials, cwd, message, session)
+                    self.remote.start_with_session(
+                        reference,
+                        credentials,
+                        self.continued_launch(&record, cwd),
+                        message,
+                        session,
+                    )
                 };
                 match started {
                     Ok(next) => CommandResponse::ok(json!({
@@ -4052,13 +4453,14 @@ impl Core {
                 reasoning_effort,
                 prompt,
             } => {
-                let launch = remote::RemoteLaunch {
+                let launch = self.delegation_launch(
                     cwd,
                     permission,
                     provider,
                     model,
                     reasoning_effort,
-                };
+                    &caller,
+                );
                 match self.remote.start_local(launch, prompt, None) {
                     Ok(record) => CommandResponse::ok(json!({ "delegation": record })),
                     Err(message) => CommandResponse::error("LOCAL_START_FAILED", message),
@@ -4090,13 +4492,11 @@ impl Core {
                          start a new delegation, or turn auto-archive off to keep sessions",
                     );
                 }
-                let launch = remote::RemoteLaunch {
-                    cwd: record.cwd.clone(),
-                    permission: record.permission.clone(),
-                    provider: record.provider.clone(),
-                    model: record.model.clone(),
-                    reasoning_effort: record.reasoning_effort.clone(),
-                };
+                let mut launch = self.continued_launch(&record, record.cwd.clone());
+                launch.permission = record.permission.clone();
+                launch.provider = record.provider.clone();
+                launch.model = record.model.clone();
+                launch.reasoning_effort = record.reasoning_effort.clone();
                 match self.remote.start_local(launch, message, Some(session)) {
                     Ok(next) => CommandResponse::ok(json!({
                         "delegation": next,
@@ -4115,6 +4515,25 @@ impl Core {
                 }
                 self.set_theme(&theme);
                 CommandResponse::done()
+            }
+            Command::SetNarratorPrefs {
+                tier,
+                cloud_endpoint,
+                cloud_model,
+                cloud_api_key,
+            } => {
+                match self
+                    .narrator_prefs
+                    .update(tier, cloud_endpoint, cloud_model, cloud_api_key)
+                {
+                    Ok(narrator) => {
+                        self.publish(ApiEvent::NarratorPrefsChanged {
+                            narrator: narrator.clone(),
+                        });
+                        CommandResponse::ok(narrator)
+                    }
+                    Err(message) => CommandResponse::error("NARRATOR_PREFS_FAILED", message),
+                }
             }
             Command::Reconnect { engine: id } => {
                 let Some(engine) = self.engine(id) else {
@@ -4592,6 +5011,10 @@ mod tests {
         fn set_bridged(&self, bridged: bool) {
             self.bridge
                 .store(bridged, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn emit(&self, event: EngineEvent) {
+            let _ = self.events.send(event);
         }
     }
 
@@ -5488,7 +5911,194 @@ mod tests {
             approval: None,
             started_at: 1,
             ended_at: None,
+            caller_session_id: None,
+            caller_engine: None,
+            caller_title: None,
+            target_engine: None,
         }
+    }
+
+    #[tokio::test]
+    async fn set_narrator_prefs_persists_the_key_and_never_returns_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Vec::new());
+        core.load_preferences(dir.path().join("preferences.json"));
+        let mut events = core.subscribe();
+        let secret = "sk-secret-value";
+        let response = core
+            .dispatch(Command::SetNarratorPrefs {
+                tier: agi_protocol::NarratorTier::Cloud,
+                cloud_endpoint: Some("https://api.example.com/v1".to_string()),
+                cloud_model: Some("gpt-4.1-mini".to_string()),
+                cloud_api_key: Some(secret.to_string()),
+            })
+            .await;
+        assert!(response.ok, "{response:?}");
+        let body = serde_json::to_string(&response).unwrap();
+        assert!(!body.contains(secret));
+        assert_eq!(response.value.as_ref().unwrap()["cloudApiKeySet"], true);
+        assert_eq!(response.value.as_ref().unwrap()["tier"], "cloud");
+        let snapshot = serde_json::to_string(&core.snapshot()).unwrap();
+        assert!(!snapshot.contains(secret));
+        assert!(core.snapshot().narrator.cloud_api_key_set);
+        let event = serde_json::to_string(&events.try_recv().unwrap()).unwrap();
+        assert!(!event.contains(secret));
+        assert!(event.contains("narrator_prefs_changed"));
+        let disk = std::fs::read_to_string(dir.path().join("narrator-prefs.json")).unwrap();
+        assert!(disk.contains(secret), "the key is stored, just not shown");
+    }
+
+    #[tokio::test]
+    async fn narrative_hub_records_a_turn_a_portal_update_and_persists_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Fake::new(EngineId::Dsh, Vec::new(), None);
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.load_preferences(dir.path().join("preferences.json"));
+        core.start().await;
+
+        let key = SessionKey::new(EngineId::Dsh, "parent");
+        let mut narratives = core.subscribe_narrative();
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(1, 1, RecordKind::UserMessage, Some("修一下")),
+        });
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(2, 1, RecordKind::AssistantMessage, Some("改好了")),
+        });
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(3, 1, RecordKind::TurnEnd, Some("success")),
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_update = false;
+        let mut saw_answer = false;
+        loop {
+            if saw_update && saw_answer {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, narratives.recv()).await {
+                Ok(Ok(agi_layout::NarrativeEvent::Update(_))) => saw_update = true,
+                Ok(Ok(agi_layout::NarrativeEvent::Answer(answer))) if answer.final_ => {
+                    saw_answer = true
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_update, "a record opens a narrative update");
+        assert!(saw_answer, "settling the turn emits a final answer");
+
+        let snapshot = core.narrative_snapshot(&key);
+        assert!(
+            snapshot.segments.iter().any(|segment| segment
+                .summary
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())),
+            "the settled segment carries a summary: {snapshot:?}"
+        );
+        let stored = core
+            .narrative_store()
+            .load_snapshot(&key)
+            .expect("the snapshot is on disk");
+        assert!(!stored.segments.is_empty());
+
+        let mut portal = delegation("d1", remote::RemoteState::Running);
+        portal.session_id = Some("child".to_string());
+        portal.caller_session_id = Some(key.to_string());
+        portal.caller_engine = Some("dsh".to_string());
+        portal.peer_name = "Studio".to_string();
+        core.remote.seed(portal.clone());
+        core.remote.publish_portal_for_test(&portal);
+
+        let after = core.narrative_snapshot(&key);
+        assert!(
+            after.segments.iter().any(|segment| {
+                segment.items.iter().any(|item| {
+                    item.delegation
+                        .as_ref()
+                        .is_some_and(|target| target.delegation_id == "d1")
+                })
+            }),
+            "the portal update binds the remote row: {after:?}"
+        );
+        assert!(core.narrative_store().load_snapshot(&key).is_some());
+    }
+
+    fn tool_call(seq: i64, call_id: &str) -> Record {
+        Record {
+            tool: Some(agi_protocol::domain::ToolInfo {
+                call_id: call_id.to_string(),
+                name: "bash".to_string(),
+                arguments: None,
+                output: None,
+            }),
+            ..record(seq, 1, RecordKind::ToolCall, None)
+        }
+    }
+
+    #[test]
+    fn a_running_tool_call_is_the_caller_when_nobody_named_one() {
+        let core = Core::new(Vec::new());
+        let running = SessionKey::new(EngineId::Claude, "sess-12");
+        let older = SessionKey::new(EngineId::Claude, "older");
+        let finished = SessionKey::new(EngineId::Dsh, "done");
+        let idle = SessionKey::new(EngineId::Codex, "idle");
+        {
+            let mut store = core.store_write();
+            let mut winner = Session::bare(running.clone(), 20);
+            winner.running = true;
+            winner.title = Some("Fix the build".to_string());
+            let mut previous = Session::bare(older.clone(), 10);
+            previous.running = true;
+            let mut settled = Session::bare(finished.clone(), 100);
+            settled.running = true;
+            let mut parked = Session::bare(idle.clone(), 200);
+            parked.running = false;
+            parked.title = Some("not running".to_string());
+            store.sessions.insert(running.clone(), winner);
+            store.sessions.insert(older.clone(), previous);
+            store.sessions.insert(finished.clone(), settled);
+            store.sessions.insert(idle.clone(), parked);
+            store.records.insert(
+                running.clone(),
+                std::collections::VecDeque::from([tool_call(1, "open")]),
+            );
+            store.records.insert(
+                older,
+                std::collections::VecDeque::from([tool_call(1, "old")]),
+            );
+            let mut closed = std::collections::VecDeque::from([tool_call(1, "closed")]);
+            closed.push_back(tool_result(2, 1, "ok"));
+            // tool_result uses call-1, so give the finished session that id.
+            closed[0].tool.as_mut().unwrap().call_id = "call-1".to_string();
+            store.records.insert(finished, closed);
+            store.records.insert(
+                idle,
+                std::collections::VecDeque::from([tool_call(1, "parked")]),
+            );
+        }
+
+        let inferred = core
+            .infer_running_tool_caller()
+            .expect("a tool is in flight");
+        assert_eq!(inferred.session_id.as_deref(), Some("claude:sess-12"));
+        assert_eq!(inferred.engine.as_deref(), Some("claude"));
+        assert_eq!(inferred.title.as_deref(), Some("Fix the build"));
+
+        let named = core.resolve_caller(CallerHint {
+            session_id: Some("codex:explicit".to_string()),
+            engine: Some("codex".to_string()),
+            title: Some("named".to_string()),
+        });
+        assert_eq!(named.session_id.as_deref(), Some("codex:explicit"));
+        assert_eq!(named.engine.as_deref(), Some("codex"));
+        assert_eq!(named.title.as_deref(), Some("named"));
     }
 
     #[test]
@@ -5918,6 +6528,30 @@ pub(crate) fn reason_of(text: Option<&str>) -> &'static str {
 /// `ToolResult` carries no error flag, so a failed call is recognised by its
 /// output. Lossy on purpose: shadow mode, and the alternative is dropping the
 /// failure signal entirely.
+/// A tool call whose result has not arrived yet.
+fn tool_in_flight(records: &VecDeque<Record>) -> bool {
+    let mut open = std::collections::HashSet::new();
+    for record in records {
+        match record.kind {
+            RecordKind::ToolCall => {
+                let id = record
+                    .tool
+                    .as_ref()
+                    .map(|tool| tool.call_id.clone())
+                    .unwrap_or_else(|| format!("seq-{}", record.seq));
+                open.insert(id);
+            }
+            RecordKind::ToolResult => {
+                if let Some(id) = record.tool.as_ref().map(|tool| tool.call_id.clone()) {
+                    open.remove(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+    !open.is_empty()
+}
+
 fn looks_failed(output: &str) -> bool {
     let head = output.trim_start();
     ["Error", "error", "failed", "FAILED", "Fatal", "fatal"]
