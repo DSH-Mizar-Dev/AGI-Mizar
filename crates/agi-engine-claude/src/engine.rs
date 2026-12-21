@@ -7,6 +7,9 @@
 //!   Reading is a file read; there is nothing to ask.
 //! - **Hooks** are the only way to observe a running session, and `PreToolUse` is
 //!   the only one that can answer for the operator — it blocks until we reply.
+//!   A hook, a child poll, and the disk refresh also publish new transcript rows
+//!   as [`EngineEvent::RecordAppended`]. A file that already existed is seeded
+//!   at its current sequence and is not replayed.
 //! - **`claude -p`** starts a turn. One process per prompt: keeping one alive
 //!   across turns means speaking a streaming-input protocol, which is a second
 //!   contract to keep working across CLI versions.
@@ -27,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agi_engine::{
     process_presence::{running as agent_process_running, AgentProcess},
@@ -223,6 +226,16 @@ struct State {
     writers: HashSet<String>,
     /// Frozen turns by (session id, deterministic frame uuid).
     frozen: HashMap<(String, String), FrozenTurn>,
+    /// Highest `seq` already published, or the silent seed for a transcript
+    /// that was already on disk. [`ClaudeEngine::create`] stores 0 so the first
+    /// turn, including a `turn/start` at byte offset 0, is live.
+    emitted_seq: HashMap<String, i64>,
+    /// `(len, mtime)` of the transcript last parsed. An unchanged pair skips
+    /// the read.
+    transcript_watermark: HashMap<String, (u64, Option<SystemTime>)>,
+    /// `running` as of the last parse. Closing a turn synthesizes `turn/end`
+    /// without a write, so a flip has to read again.
+    transcript_running: HashMap<String, bool>,
 }
 
 impl State {
@@ -235,6 +248,9 @@ impl State {
             overrides: HashMap::new(),
             writers: HashSet::new(),
             frozen: HashMap::new(),
+            emitted_seq: HashMap::new(),
+            transcript_watermark: HashMap::new(),
+            transcript_running: HashMap::new(),
         }
     }
 }
@@ -266,6 +282,9 @@ pub struct ClaudeEngine {
     /// answer only changes when the operator edits settings or installs the
     /// app. Five seconds keeps the lamp responsive without a file read per poll.
     bridge_cache: Mutex<Option<(Instant, BridgeHealth)>>,
+    /// One live-record scan at a time, so a hook and a child poll cannot emit
+    /// the same `seq` twice.
+    record_sync: Mutex<()>,
     /// A weak handle to self, so a method taking `&self` can start a task that
     /// owns the engine. `Arc::new_cyclic` fills it in after construction.
     me: Weak<ClaudeEngine>,
@@ -286,6 +305,7 @@ impl ClaudeEngine {
             binary_available: AtomicBool::new(true),
             usage_cache: Mutex::new(agi_engine::usage::ScanCache::new()),
             bridge_cache: Mutex::new(None),
+            record_sync: Mutex::new(()),
             me: me.clone(),
         })
     }
@@ -438,8 +458,19 @@ impl ClaudeEngine {
                     .insert(session.key.id.clone(), session.clone());
             }
             for id in known {
-                if !sessions.iter().any(|session| session.key.id == id) {
-                    state.sessions.remove(&id);
+                if sessions.iter().any(|session| session.key.id == id) {
+                    continue;
+                }
+                // A session minted by `create` has no file yet. Keep its zero
+                // cursor so the first turn is not mistaken for cold history
+                // when the transcript appears.
+                let pending_create = state.emitted_seq.get(&id).copied() == Some(0)
+                    && !state.transcript_watermark.contains_key(&id);
+                state.sessions.remove(&id);
+                if !pending_create {
+                    state.emitted_seq.remove(&id);
+                    state.transcript_watermark.remove(&id);
+                    state.transcript_running.remove(&id);
                 }
             }
         }
@@ -459,7 +490,15 @@ impl ClaudeEngine {
         let sessions = self.refresh_sessions();
         let after = self.state().sessions.clone();
         for session in sessions {
-            if before.get(&session.key.id) != Some(&session) {
+            let id = &session.key.id;
+            let changed = before.get(id) != Some(&session);
+            let unseen = !self.state().emitted_seq.contains_key(id);
+            // A cold session that is already seeded stays on disk. Running and
+            // just-changed rows publish whatever was appended since the cursor.
+            if session.running || changed || unseen {
+                self.sync_live_records(id, false);
+            }
+            if changed {
                 self.emit(EngineEvent::SessionUpdated(session));
             }
         }
@@ -470,6 +509,138 @@ impl ClaudeEngine {
                     id.clone(),
                 )));
             }
+        }
+    }
+
+    /// Publish transcript rows whose `seq` is past this session's cursor.
+    ///
+    /// `force` re-reads even when the file's size and mtime are unchanged. The
+    /// read is also repeated when `running` flips, because `turn/end` and the
+    /// final assistant message are synthesized from that flag. The first time a
+    /// transcript is seen, and the session was not minted by [`Self::create`],
+    /// the cursor is set to the current maximum and nothing is emitted.
+    fn sync_live_records(&self, session_id: &str, force: bool) {
+        let _gate = self
+            .record_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let Some(file) = self.transcript_of(session_id) else {
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(&file.path) else {
+            return;
+        };
+        let stamp = (metadata.len(), metadata.modified().ok());
+        let running = {
+            let state = self.state();
+            state.children.contains_key(session_id) || state.active.contains(session_id)
+        };
+        let (cursor, has_watermark, previous_running) = {
+            let state = self.state();
+            let cursor = state.emitted_seq.get(session_id).copied();
+            let same_file = state.transcript_watermark.get(session_id) == Some(&stamp);
+            let same_running = state.transcript_running.get(session_id).copied() == Some(running);
+            if !force && cursor.is_some() && same_file && same_running {
+                return;
+            }
+            (
+                cursor,
+                state.transcript_watermark.contains_key(session_id),
+                state.transcript_running.get(session_id).copied(),
+            )
+        };
+
+        let Ok(text) = std::fs::read_to_string(&file.path) else {
+            return;
+        };
+        let parsed = transcript::parse(&text, running);
+
+        // Cold history is not a live event. An empty file is not history: the
+        // cursor stays at 0 so the first real rows still emit.
+        if cursor.is_none() {
+            let mut state = self.state();
+            if parsed.records.is_empty() {
+                state.emitted_seq.insert(session_id.to_string(), 0);
+                state
+                    .transcript_running
+                    .insert(session_id.to_string(), running);
+                return;
+            }
+            let seed = parsed
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .max()
+                .unwrap_or(0);
+            state.emitted_seq.insert(session_id.to_string(), seed);
+            state
+                .transcript_watermark
+                .insert(session_id.to_string(), stamp);
+            state
+                .transcript_running
+                .insert(session_id.to_string(), running);
+            return;
+        }
+
+        let cursor = cursor.unwrap_or(0);
+        // `create` stores 0 and no watermark. `seq == 0` is the turn/start at
+        // byte 0; a strict `>` would drop it.
+        let origin_open = cursor == 0 && !has_watermark;
+        let mut seen = HashSet::new();
+        let mut fresh = Vec::new();
+        for record in &parsed.records {
+            let past_cursor = record.seq > cursor || (origin_open && record.seq == 0);
+            if past_cursor && seen.insert(record.seq) {
+                fresh.push(record.clone());
+            }
+        }
+        // Closing the turn adds the assistant message and `turn/end` on seqs
+        // that may sit below a tool slot already published from the same line.
+        if let Some(was_running) = previous_running {
+            if was_running != running {
+                let prior = transcript::parse(&text, was_running);
+                let prior_seqs: HashSet<i64> =
+                    prior.records.iter().map(|record| record.seq).collect();
+                for record in &parsed.records {
+                    if !prior_seqs.contains(&record.seq) && seen.insert(record.seq) {
+                        fresh.push(record.clone());
+                    }
+                }
+            }
+        }
+        fresh.sort_by_key(|record| record.seq);
+        let new_cursor = fresh
+            .last()
+            .map(|record| record.seq)
+            .unwrap_or(cursor)
+            .max(cursor);
+
+        {
+            let mut state = self.state();
+            state.emitted_seq.insert(session_id.to_string(), new_cursor);
+            // Leave the watermark unset while a created session is still empty,
+            // so the first append is still the origin (and still includes seq 0).
+            let still_open = origin_open && parsed.records.is_empty();
+            if !still_open {
+                state
+                    .transcript_watermark
+                    .insert(session_id.to_string(), stamp);
+            }
+            state
+                .transcript_running
+                .insert(session_id.to_string(), running);
+        }
+
+        if fresh.is_empty() {
+            return;
+        }
+        let key = SessionKey::new(EngineId::Claude, session_id);
+        for record in fresh {
+            self.emit(EngineEvent::RecordAppended {
+                session: key.clone(),
+                record,
+            });
         }
     }
 
@@ -650,8 +821,14 @@ impl ClaudeEngine {
                 if exited {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // The transcript is appended while the child runs. An unchanged
+                // file is one stat inside `sync_live_records`.
+                engine.sync_live_records(&session_id, false);
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
+            // The child is already out of `children`, so this parse sees the
+            // turn as finished and publishes `turn/end`.
+            engine.sync_live_records(&session_id, true);
             engine.refresh_sessions();
             engine.touch(&session_id);
         });
@@ -1061,8 +1238,16 @@ impl ClaudeEngine {
             .and_then(Value::as_str)
             .map(str::to_string);
 
+        // `PreToolUse` may block for the operator. Publish rows that are already
+        // on disk before that wait; the lifecycle flag is unchanged by this hook.
+        if event == "PreToolUse" {
+            if let Some(id) = &session {
+                self.sync_live_records(id, false);
+            }
+            return self.pre_tool_use(payload, session).await;
+        }
+
         match event {
-            "PreToolUse" => self.pre_tool_use(payload, session).await,
             // Everything else is a hint that a row changed. The transcript is
             // the truth; this only decides when to look at it again — and, for
             // the two lifecycle hooks, whether the turn is still open.
@@ -1075,11 +1260,10 @@ impl ClaudeEngine {
                 if let Some(id) = &session {
                     self.state().active.insert(id.clone());
                 }
-                if let Some(id) = session {
+                if let Some(id) = &session {
                     self.refresh_sessions();
-                    self.touch(&id);
+                    self.touch(id);
                 }
-                None
             }
             "UserPromptSubmit" => {
                 if let Some(id) = &session {
@@ -1087,11 +1271,10 @@ impl ClaudeEngine {
                     state.active.insert(id.clone());
                     state.bridged.insert(id.clone());
                 }
-                if let Some(id) = session {
+                if let Some(id) = &session {
                     self.refresh_sessions();
-                    self.touch(&id);
+                    self.touch(id);
                 }
-                None
             }
             "Stop" | "SessionEnd" => {
                 if let Some(id) = &session {
@@ -1099,21 +1282,23 @@ impl ClaudeEngine {
                     state.active.remove(id);
                     state.bridged.remove(id);
                 }
-                if let Some(id) = session {
+                if let Some(id) = &session {
                     self.refresh_sessions();
-                    self.touch(&id);
+                    self.touch(id);
                 }
-                None
             }
-            "SubagentStop" | "Notification" | "PreCompact" => {
-                if let Some(id) = session {
+            "PostToolUse" | "SubagentStop" | "Notification" | "PreCompact" => {
+                if let Some(id) = &session {
                     self.refresh_sessions();
-                    self.touch(&id);
+                    self.touch(id);
                 }
-                None
             }
-            _ => None,
+            _ => {}
         }
+        if let Some(id) = &session {
+            self.sync_live_records(id, false);
+        }
+        None
     }
 
     /// The one hook that can answer for the operator.
@@ -1282,41 +1467,9 @@ impl ClaudeEngine {
             state.bridged.insert(session.id.clone());
         }
 
-        // Watch for the end, then refresh: the transcript is what changed.
-        let engine = Arc::clone(self);
-        let id = session.id.clone();
-        tokio::spawn(async move {
-            loop {
-                let exited = {
-                    let mut state = engine.state();
-                    match state.children.get_mut(&id) {
-                        Some(child) => match child.try_wait() {
-                            Ok(Some(_)) => {
-                                state.children.remove(&id);
-                                true
-                            }
-                            Ok(None) => false,
-                            Err(_) => {
-                                state.children.remove(&id);
-                                true
-                            }
-                        },
-                        None => true,
-                    }
-                };
-                if exited {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            {
-                let mut state = engine.state();
-                state.writers.remove(&id);
-                state.bridged.remove(&id);
-            }
-            engine.refresh_sessions();
-            engine.touch(&id);
-        });
+        // The same watcher the frozen path uses: poll the transcript while the
+        // child is alive, then force one last read after it leaves `children`.
+        self.watch_child(session.id.clone(), None);
 
         Ok(())
     }
@@ -1709,7 +1862,11 @@ impl Engine for ClaudeEngine {
         let key = SessionKey::new(EngineId::Claude, &id);
         let mut session = Session::bare(key.clone(), now_ms());
         session.cwd = cwd.map(str::to_string);
-        self.state().sessions.insert(id.clone(), session.clone());
+        {
+            let mut state = self.state();
+            state.sessions.insert(id.clone(), session.clone());
+            state.emitted_seq.insert(id, 0);
+        }
         self.emit(EngineEvent::SessionUpdated(session));
         Ok(key)
     }
@@ -2193,6 +2350,8 @@ fn kind_slug(kind: ActivityKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[tokio::test]
@@ -2313,5 +2472,219 @@ mod tests {
             .set_model(&key, "claude-sonnet")
             .await
             .expect("the CLI surface is controllable");
+    }
+
+    fn line(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    fn write_transcript(root: &std::path::Path, session_id: &str, body: &str) -> PathBuf {
+        let dir = root.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{session_id}.jsonl"));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn user_line(text: &str, at: &str) -> String {
+        line(json!({
+            "type": "user",
+            "timestamp": at,
+            "cwd": "/tmp/work",
+            "message": { "role": "user", "content": [{ "type": "text", "text": text }] }
+        }))
+    }
+
+    fn assistant_line(blocks: Value, at: &str) -> String {
+        line(json!({
+            "type": "assistant",
+            "timestamp": at,
+            "message": { "role": "assistant", "model": "claude-opus-4", "content": blocks }
+        }))
+    }
+
+    fn tool_result_line(output: &str, at: &str) -> String {
+        line(json!({
+            "type": "user",
+            "timestamp": at,
+            "message": {
+                "role": "user",
+                "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": output }]
+            }
+        }))
+    }
+
+    fn tool_use_line(at: &str) -> String {
+        assistant_line(
+            json!([{ "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } }]),
+            at,
+        )
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<EngineEvent>) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn appended(events: &[EngineEvent]) -> Vec<Record> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                EngineEvent::RecordAppended { record, .. } => Some(record.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cold_transcript_seeds_the_cursor_and_appends_only_new_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "aaaa1111-2222-3333-4444-555566667777";
+        let history = format!(
+            "{}{}",
+            user_line("history prompt", "2026-10-27T05:00:00Z"),
+            assistant_line(
+                json!([{ "type": "text", "text": "history answer" }]),
+                "2026-10-27T05:00:05Z"
+            )
+        );
+        write_transcript(dir.path(), session_id, &history);
+
+        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let mut rx = engine.subscribe();
+        engine.refresh_from_disk();
+        let seeded_events = drain(&mut rx);
+        assert!(
+            appended(&seeded_events).is_empty(),
+            "cold history must not be replayed as RecordAppended"
+        );
+        let seeded = engine
+            .state()
+            .emitted_seq
+            .get(session_id)
+            .copied()
+            .expect("the cursor is seeded");
+        let history_max = transcript::parse(&history, false)
+            .records
+            .iter()
+            .map(|record| record.seq)
+            .max()
+            .unwrap();
+        assert_eq!(seeded, history_max);
+
+        let addition = format!(
+            "{}{}{}{}",
+            user_line("new prompt", "2026-10-27T05:01:00Z"),
+            tool_use_line("2026-10-27T05:01:02Z"),
+            tool_result_line("a.txt", "2026-10-27T05:01:03Z"),
+            assistant_line(
+                json!([{ "type": "text", "text": "one file" }]),
+                "2026-10-27T05:01:05Z"
+            )
+        );
+        let path = dir.path().join("proj").join(format!("{session_id}.jsonl"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(addition.as_bytes())
+            .unwrap();
+
+        engine.sync_live_records(session_id, false);
+        let live = appended(&drain(&mut rx));
+        let full = format!("{history}{addition}");
+        let expected: Vec<Record> = transcript::parse(&full, false)
+            .records
+            .into_iter()
+            .filter(|record| record.seq > seeded)
+            .collect();
+        assert_eq!(live, expected);
+        assert!(live.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        let kinds: Vec<RecordKind> = live.iter().map(|record| record.kind).collect();
+        assert!(kinds.contains(&RecordKind::UserMessage));
+        assert!(kinds.contains(&RecordKind::ToolCall));
+        assert!(kinds.contains(&RecordKind::ToolResult));
+        assert!(kinds.contains(&RecordKind::AssistantMessage));
+        assert!(kinds.contains(&RecordKind::TurnEnd));
+        assert!(live
+            .iter()
+            .all(|record| record.text.as_deref() != Some("history prompt")));
+        assert!(live
+            .iter()
+            .any(|record| record.text.as_deref() == Some("new prompt")));
+
+        engine.sync_live_records(session_id, false);
+        assert!(
+            appended(&drain(&mut rx)).is_empty(),
+            "a second sync must not emit the same rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_created_session_emits_its_first_turn_and_closes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let mut rx = engine.subscribe();
+        let key = engine.create(Some("/tmp/work")).await.unwrap();
+        assert_eq!(engine.state().emitted_seq.get(&key.id).copied(), Some(0));
+        let _ = drain(&mut rx);
+
+        let body = format!(
+            "{}{}{}{}",
+            user_line("do the thing", "2026-10-27T05:00:00Z"),
+            tool_use_line("2026-10-27T05:00:02Z"),
+            tool_result_line("ok", "2026-10-27T05:00:03Z"),
+            assistant_line(
+                json!([{ "type": "text", "text": "done" }]),
+                "2026-10-27T05:00:05Z"
+            )
+        );
+        write_transcript(dir.path(), &key.id, &body);
+        engine.state().active.insert(key.id.clone());
+
+        engine.sync_live_records(&key.id, false);
+        let open = appended(&drain(&mut rx));
+        assert!(open.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert!(open
+            .iter()
+            .any(|record| record.kind == RecordKind::TurnStart));
+        assert!(open
+            .iter()
+            .any(|record| record.kind == RecordKind::UserMessage));
+        assert!(open
+            .iter()
+            .any(|record| record.kind == RecordKind::ToolCall));
+        assert!(open
+            .iter()
+            .any(|record| record.kind == RecordKind::ToolResult));
+        assert!(open.iter().all(|record| record.kind != RecordKind::TurnEnd));
+        assert!(open
+            .iter()
+            .all(|record| record.kind != RecordKind::AssistantMessage));
+
+        engine.state().active.remove(&key.id);
+        engine.sync_live_records(&key.id, false);
+        let closed = appended(&drain(&mut rx));
+        assert!(closed.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+        assert!(closed
+            .iter()
+            .any(|record| record.kind == RecordKind::AssistantMessage));
+        assert!(closed
+            .iter()
+            .any(|record| record.kind == RecordKind::TurnEnd));
+        assert!(closed.iter().all(|record| {
+            record.kind == RecordKind::AssistantMessage || record.kind == RecordKind::TurnEnd
+        }));
+
+        let mut all = open;
+        all.extend(closed);
+        let expected = transcript::parse(&body, false).records;
+        assert_eq!(all, expected);
+
+        engine.sync_live_records(&key.id, false);
+        assert!(appended(&drain(&mut rx)).is_empty());
     }
 }

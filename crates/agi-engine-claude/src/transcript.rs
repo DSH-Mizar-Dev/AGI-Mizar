@@ -53,7 +53,9 @@ struct TurnAccum {
     start_ms: i64,
     /// Latest timestamp seen in this turn, for the end marker.
     last_ms: i64,
-    /// Sequence and byte offset of the turn's last record, for the end marker.
+    /// `offset * 10` of the turn's last timestamped line. Slot 9 on that line is
+    /// the end marker, so the marker stays above the line's other records and
+    /// below the next line.
     last_seq: i64,
     /// The last thing the model said in this turn.
     last_assistant: Option<(i64, String)>,
@@ -154,6 +156,10 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                 for block in blocks(message) {
                     match block.get("type").and_then(Value::as_str) {
                         Some("tool_use") => {
+                            // Slot 9 is reserved for the turn-end marker.
+                            if slot == 9 {
+                                slot += 1;
+                            }
                             out.records.push(Record {
                                 seq: seq_base + slot,
                                 time,
@@ -268,8 +274,11 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                 tool: None,
             });
         }
+        // `last_seq` is already `offset * 10`. Adding the slot keeps the marker
+        // on that line (`seq = offset * 10 + slot`). Multiplying again would
+        // place it after later turns and break an incremental cursor.
         out.records.push(Record {
-            seq: turn.last_seq * 10 + 9,
+            seq: turn.last_seq + 9,
             time: turn.last_ms,
             turn: Some(turn.number),
             step: None,
@@ -627,6 +636,20 @@ mod tests {
         assert_eq!(seqs, sorted);
         seqs.dedup();
         assert_eq!(seqs.len(), parsed.records.len());
+        let end = parsed
+            .records
+            .iter()
+            .find(|record| record.kind == RecordKind::TurnEnd && record.turn == Some(1))
+            .map(|record| record.seq)
+            .unwrap();
+        assert!(
+            parsed
+                .records
+                .iter()
+                .filter(|record| record.turn == Some(2))
+                .all(|record| record.seq > end),
+            "a later turn must sort after the previous turn/end so a seq cursor can append"
+        );
     }
 
     #[test]
