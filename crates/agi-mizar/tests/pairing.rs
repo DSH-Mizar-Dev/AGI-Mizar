@@ -15,8 +15,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+/// Point `switch_relay`'s developer-mode lookup away from the real profile.
+///
+/// The lookup reads `~/.agi-mizar/developer-relay` unless `MIZAR_DATA_DIR` says
+/// otherwise. These tests share one process and run in parallel, so the empty
+/// directory stays in place for the whole binary: restoring the real profile
+/// between tests would let one `relay.set` observe another test's marker.
+fn isolate_developer_relay() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = tempfile::tempdir().expect("pairing data dir");
+        let path = dir.keep();
+        std::env::set_var("MIZAR_DATA_DIR", &path);
+        std::env::remove_var("MIZAR_DEV_RELAY");
+    });
+}
+
 /// A server over an empty kernel and a temporary roster.
 async fn start() -> (Arc<MizarServer>, Arc<DeviceStore>, tempfile::TempDir) {
+    isolate_developer_relay();
     let dir = tempfile::tempdir().unwrap();
     let store = DeviceStore::open(dir.path().join("devices.json"), "test-host").unwrap();
     let core = Core::new(Vec::new());
@@ -323,6 +340,7 @@ async fn asking_for_the_code_again_does_not_deadlock() {
 /// the operator's own choice, so it is the one addition the list allows.
 #[tokio::test]
 async fn the_tunnel_moves_only_to_the_configured_self_hosted_origin() {
+    isolate_developer_relay();
     let dir = tempfile::tempdir().unwrap();
     let store = DeviceStore::open(dir.path().join("devices.json"), "test-host").unwrap();
     let core = Core::new(Vec::new());
@@ -383,6 +401,7 @@ async fn the_tunnel_moves_only_to_the_configured_self_hosted_origin() {
 /// all.
 #[tokio::test]
 async fn a_self_hosted_peer_pairs_with_a_marker_and_is_gated_by_the_remote_switch() {
+    isolate_developer_relay();
     let dir = tempfile::tempdir().unwrap();
     let store = DeviceStore::open(dir.path().join("devices.json"), "test-host").unwrap();
     let core = Core::new(Vec::new());
