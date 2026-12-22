@@ -127,6 +127,10 @@ pub struct NarrativeAction {
     pub past_text: String,
     #[serde(default)]
     pub target: Option<String>,
+    /// Workspace path of a file row, so a client can open and dedupe the file.
+    /// Omitted on the wire when absent. `target` stays the short display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     #[serde(default)]
     pub file_ext: Option<String>,
     #[serde(default)]
@@ -238,6 +242,7 @@ mod tests {
             present_text: "正在分析 AppModel.swift L234-595".into(),
             past_text: "已分析 AppModel.swift L234-595".into(),
             target: Some("AppModel.swift".into()),
+            file_path: None,
             file_ext: Some("swift".into()),
             line_range: Some("L234-595".into()),
             added_lines: None,
@@ -357,7 +362,39 @@ mod tests {
 
         let restored: TurnNarrativeSegment = serde_json::from_value(wire).unwrap();
         assert!(!restored.items[0].needs_gloss);
+        assert!(restored.items[0].file_path.is_none());
         assert_eq!(restored.segment_id, "turn-4-seg-0");
+    }
+
+    #[test]
+    fn file_path_serializes_as_file_path_and_stays_optional() {
+        let mut with_path = action();
+        with_path.file_path = Some("iOS/DSH-Mizar/App/AppModel.swift".into());
+        let wire = serde_json::to_value(with_path).unwrap();
+        assert_eq!(wire["filePath"], "iOS/DSH-Mizar/App/AppModel.swift");
+        assert!(wire.get("file_path").is_none());
+        let restored: NarrativeAction = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            restored.file_path.as_deref(),
+            Some("iOS/DSH-Mizar/App/AppModel.swift")
+        );
+
+        let wire = serde_json::to_value(action()).unwrap();
+        assert!(wire.get("filePath").is_none());
+        assert!(wire.get("file_path").is_none());
+
+        let legacy = serde_json::json!({
+            "id": "act-old",
+            "kind": "write",
+            "status": "done",
+            "presentText": "正在修改 AppModel.swift",
+            "pastText": "已写入 AppModel.swift",
+            "target": "AppModel.swift",
+            "startedAt": 1
+        });
+        let old: NarrativeAction = serde_json::from_value(legacy).unwrap();
+        assert!(old.file_path.is_none());
+        assert_eq!(old.target.as_deref(), Some("AppModel.swift"));
     }
 
     #[test]

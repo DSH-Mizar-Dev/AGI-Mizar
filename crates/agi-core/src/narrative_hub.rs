@@ -811,6 +811,7 @@ mod tests {
             present_text: "正在执行 git status".to_string(),
             past_text: "已执行 git status".to_string(),
             target: Some("git status".to_string()),
+            file_path: None,
             file_ext: None,
             line_range: None,
             added_lines: None,

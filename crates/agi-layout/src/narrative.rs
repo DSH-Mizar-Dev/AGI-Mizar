@@ -244,6 +244,7 @@ impl NarrativeMachine {
                 action.needs_gloss = false;
                 action.delegation = Some(target);
                 action.target = Some(host);
+                action.file_path = None;
                 action.present_text = present;
                 action.past_text = past;
             });
@@ -260,6 +261,7 @@ impl NarrativeMachine {
             present_text: present,
             past_text: past,
             target: Some(host),
+            file_path: None,
             file_ext: None,
             line_range: None,
             added_lines: None,
@@ -336,6 +338,7 @@ impl NarrativeMachine {
             present_text: present,
             past_text: past,
             target: Some(app.to_string()),
+            file_path: None,
             file_ext: None,
             line_range: None,
             added_lines: None,
@@ -1161,6 +1164,7 @@ impl NarrativeMachine {
             present_text: String::new(),
             past_text: String::new(),
             target: old.target.clone(),
+            file_path: None,
             file_ext: old.file_ext.clone(),
             line_range: None,
             added_lines: None,
@@ -1660,6 +1664,7 @@ fn build_action(
         present_text: present,
         past_text: past,
         target,
+        file_path: file_path_of(class, &args),
         file_ext,
         line_range,
         added_lines: added,
@@ -1671,6 +1676,41 @@ fn build_action(
         children: Vec::new(),
         needs_gloss,
     }
+}
+
+const FILE_ARG_KEYS: &[&str] = &[
+    "file_path",
+    "filePath",
+    "path",
+    "file",
+    "target_file",
+    "targetFile",
+];
+
+fn file_path_of(class: Class, args: &Value) -> Option<String> {
+    match class {
+        Class::Read | Class::Write | Class::Edit => arg_str(args, FILE_ARG_KEYS)
+            .map(normalize_file_path)
+            .filter(|path| !path.is_empty()),
+        Class::Search
+        | Class::Command
+        | Class::Subagent
+        | Class::Remote
+        | Class::Browser
+        | Class::Tool => None,
+    }
+}
+
+/// Trim surrounding whitespace and drop a leading `./`.
+///
+/// Relative paths such as `iOS/.../AppModel.swift` and absolute paths stay
+/// otherwise unchanged, so the host can resolve them with `file.stat`.
+fn normalize_file_path(path: &str) -> String {
+    let mut rest = path.trim();
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped.trim_start();
+    }
+    rest.trim().to_string()
 }
 
 #[allow(clippy::type_complexity)]
@@ -1693,17 +1733,7 @@ fn phrase_action(
 ) {
     match class {
         Class::Read => {
-            let path = arg_str(
-                args,
-                &[
-                    "file_path",
-                    "filePath",
-                    "path",
-                    "file",
-                    "target_file",
-                    "targetFile",
-                ],
-            );
+            let path = arg_str(args, FILE_ARG_KEYS);
             let (file_name, ext) = path
                 .map(file_parts)
                 .unwrap_or_else(|| (name.to_string(), None));
@@ -1723,17 +1753,7 @@ fn phrase_action(
             )
         }
         Class::Write | Class::Edit => {
-            let path = arg_str(
-                args,
-                &[
-                    "file_path",
-                    "filePath",
-                    "path",
-                    "file",
-                    "target_file",
-                    "targetFile",
-                ],
-            );
+            let path = arg_str(args, FILE_ARG_KEYS);
             let (file_name, ext) = path
                 .map(file_parts)
                 .unwrap_or_else(|| (name.to_string(), None));
@@ -2777,6 +2797,7 @@ fn paint_group(group: &mut NarrativeAction, locale: NarrativeLocale) {
     group.kind = NarrativeActionKind::Group;
     group.line_range = None;
     group.delegation = None;
+    group.file_path = None;
 }
 
 fn group_line(
@@ -3408,6 +3429,141 @@ mod tests {
         assert_eq!(item.added_lines, Some(2));
         assert_eq!(item.deleted_lines, Some(1));
         assert_eq!(item.past_text, "Wrote AppModel.swift +2 -1");
+    }
+
+    #[test]
+    fn file_actions_publish_a_normalized_path_and_keep_the_short_target() {
+        let mut write = machine(NarrativeLocale::En);
+        write.on_record(&user(1, 1_000, 1, "write"));
+        write.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "write_file",
+            r#"{"file_path":"  ./src/app.swift  ","contents":"hi\n"}"#,
+        ));
+        let item = &write.snapshot().segments[0].items[0];
+        assert_eq!(item.kind, NarrativeActionKind::Write);
+        assert_eq!(item.target.as_deref(), Some("app.swift"));
+        assert_eq!(item.file_path.as_deref(), Some("src/app.swift"));
+
+        let mut edit = machine(NarrativeLocale::En);
+        edit.on_record(&user(1, 1_000, 1, "edit"));
+        edit.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "edit_file",
+            r#"{"path":"./src/app.swift","old_string":"a\n","new_string":"b\n"}"#,
+        ));
+        let item = &edit.snapshot().segments[0].items[0];
+        assert_eq!(item.kind, NarrativeActionKind::Edit);
+        assert_eq!(item.target.as_deref(), Some("app.swift"));
+        assert_eq!(item.file_path.as_deref(), Some("src/app.swift"));
+
+        let mut read = machine(NarrativeLocale::En);
+        read.on_record(&user(1, 1_000, 1, "read"));
+        read.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "read_file",
+            r#"{"filePath":"./src/app.swift"}"#,
+        ));
+        let item = &read.snapshot().segments[0].items[0];
+        assert_eq!(item.kind, NarrativeActionKind::Read);
+        assert_eq!(item.target.as_deref(), Some("app.swift"));
+        assert_eq!(item.file_path.as_deref(), Some("src/app.swift"));
+
+        let mut grouped = machine(NarrativeLocale::Zh);
+        grouped.on_record(&user(1, 1_000, 1, "改两次"));
+        grouped.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "edit",
+            r#"{"path":"./src/app.swift","old_string":"a\n","new_string":"b\n"}"#,
+        ));
+        grouped.on_record(&call(
+            3,
+            1_200,
+            1,
+            "c2",
+            "edit_file",
+            r#"{"file_path":"  ./src/app.swift","old_string":"b\n","new_string":"c\n"}"#,
+        ));
+        let group = &grouped.snapshot().segments[0].items[0];
+        assert_eq!(group.kind, NarrativeActionKind::Group);
+        assert!(group.file_path.is_none());
+        assert_eq!(group.target.as_deref(), Some("app.swift"));
+        assert_eq!(group.children.len(), 2);
+        assert!(group.children.iter().all(|child| {
+            child.file_path.as_deref() == Some("src/app.swift")
+                && child.target.as_deref() == Some("app.swift")
+        }));
+
+        let mut command = machine(NarrativeLocale::En);
+        command.on_record(&user(1, 1_000, 1, "status"));
+        command.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "shell",
+            r#"{"command":"git status"}"#,
+        ));
+        let item = &command.snapshot().segments[0].items[0];
+        assert_eq!(item.kind, NarrativeActionKind::Command);
+        assert!(item.file_path.is_none());
+
+        let mut search = machine(NarrativeLocale::En);
+        search.on_record(&user(1, 1_000, 1, "find"));
+        search.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "grep",
+            r#"{"pattern":"filePath","path":"./src"}"#,
+        ));
+        let item = &search.snapshot().segments[0].items[0];
+        assert_eq!(item.kind, NarrativeActionKind::Search);
+        assert!(item.file_path.is_none());
+
+        let mut absolute = machine(NarrativeLocale::En);
+        absolute.on_record(&user(1, 1_000, 1, "abs"));
+        absolute.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "read",
+            r#"{"path":"/Users/example/foo.swift"}"#,
+        ));
+        let item = &absolute.snapshot().segments[0].items[0];
+        assert_eq!(item.target.as_deref(), Some("foo.swift"));
+        assert_eq!(item.file_path.as_deref(), Some("/Users/example/foo.swift"));
+
+        let mut relative = machine(NarrativeLocale::En);
+        relative.on_record(&user(1, 1_000, 1, "rel"));
+        relative.on_record(&call(
+            2,
+            1_100,
+            1,
+            "c1",
+            "read",
+            r#"{"path":"iOS/DSH-Mizar/App/AppModel.swift"}"#,
+        ));
+        let item = &relative.snapshot().segments[0].items[0];
+        assert_eq!(item.target.as_deref(), Some("AppModel.swift"));
+        assert_eq!(
+            item.file_path.as_deref(),
+            Some("iOS/DSH-Mizar/App/AppModel.swift")
+        );
     }
 
     #[test]
