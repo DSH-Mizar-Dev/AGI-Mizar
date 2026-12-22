@@ -371,6 +371,7 @@ impl NarrativeHub {
         self.step(session, |machine| machine.on_interaction_resolved());
     }
 
+    #[cfg(target_os = "macos")]
     pub fn on_computer_use(
         &self,
         session: &SessionKey,
