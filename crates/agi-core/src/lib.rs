@@ -1167,6 +1167,45 @@ impl Core {
         self.narrative.snapshot(session)
     }
 
+    /// Close zombie narrative rows for one session from the records already cached.
+    pub fn reconcile_narrative(&self, session: &SessionKey) {
+        let (running, pending, records) = {
+            let store = self.store_read();
+            let running = store.sessions.get(session).is_some_and(|item| item.running);
+            let pending = store
+                .interactions
+                .values()
+                .any(|interaction| interaction.session.as_ref() == Some(session));
+            let records: Vec<Record> = store
+                .records
+                .get(session)
+                .map(|records| records.iter().cloned().collect())
+                .unwrap_or_default();
+            (running, pending, records)
+        };
+        self.narrative
+            .reconcile_session(session, running, pending, &records);
+    }
+
+    /// Same repair as [`Self::reconcile_narrative`], using `records` instead of the cache.
+    ///
+    /// The first `session.narrative` after a restart often has an empty cache
+    /// and a snapshot that was saved by an older build. The page the engine
+    /// just returned is what makes that repair possible.
+    pub fn reconcile_narrative_with_records(&self, session: &SessionKey, records: &[Record]) {
+        let (running, pending) = {
+            let store = self.store_read();
+            let running = store.sessions.get(session).is_some_and(|item| item.running);
+            let pending = store
+                .interactions
+                .values()
+                .any(|interaction| interaction.session.as_ref() == Some(session));
+            (running, pending)
+        };
+        self.narrative
+            .reconcile_session(session, running, pending, records);
+    }
+
     /// The open segment's macro line, when it has one.
     pub fn active_focus(&self, session: &SessionKey) -> Option<String> {
         self.narrative.active_focus(session)
@@ -3033,6 +3072,9 @@ impl Core {
                         .insert(key.clone());
                 }
                 self.publish(ApiEvent::SessionUpdated { session });
+                if !now_running {
+                    self.reconcile_narrative(&key);
+                }
                 // The lamp is the persistent bridge, but a session edge is still
                 // a cheap moment to re-announce it (and a Claude child starting
                 // or stopping can mean the bridge's own health moved).
@@ -3115,6 +3157,12 @@ impl Core {
                         // The canonical body changed, but this is not a new
                         // append. Re-running state, dataset and settlement work
                         // here would make one engine record look like two turns.
+                        // The narrative answer is the exception: a replaced
+                        // assistant body is the same message growing, and the
+                        // phone is still showing the truncated one.
+                        if record.kind == RecordKind::AssistantMessage {
+                            self.narrative.on_replaced_record(&session, &record);
+                        }
                         self.publish(ApiEvent::RecordAppended { session, record });
                         if let Some(session) = current_session {
                             // Existing clients already treat this event as the
@@ -6028,6 +6076,82 @@ mod tests {
             "the portal update binds the remote row: {after:?}"
         );
         assert!(core.narrative_store().load_snapshot(&key).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_assistant_body_updates_the_narrative_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Fake::new(EngineId::Opencode, Vec::new(), None);
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.load_preferences(dir.path().join("preferences.json"));
+        core.start().await;
+
+        let key = SessionKey::new(EngineId::Opencode, "ses_d67391b83ffddal2IkO4E8AvG9");
+        let prefix = "截至 **22:53";
+        let mut full = String::from(prefix);
+        while full.chars().count() < 425 {
+            full.push('答');
+        }
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(1, 45, RecordKind::UserMessage, Some("现在几点")),
+        });
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(2, 45, RecordKind::AssistantMessage, Some(prefix)),
+        });
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(3, 45, RecordKind::TurnEnd, Some("success")),
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let ready = core
+                .narrative_snapshot(&key)
+                .active_answer
+                .as_ref()
+                .is_some_and(|answer| answer.final_ && answer.text == prefix);
+            if ready {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "the truncated answer never settled: {:?}",
+                    core.narrative_snapshot(&key).active_answer
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let mut narratives = core.subscribe_narrative();
+        engine.emit(EngineEvent::RecordAppended {
+            session: key.clone(),
+            record: record(2, 45, RecordKind::AssistantMessage, Some(&full)),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, narratives.recv()).await {
+                Ok(Ok(agi_layout::NarrativeEvent::Answer(answer)))
+                    if answer.full && answer.final_ && answer.delta == full =>
+                {
+                    saw = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        assert!(saw, "ReplacedBody emits the completed answer");
+        let answer = core
+            .narrative_snapshot(&key)
+            .active_answer
+            .expect("the snapshot keeps the replaced body");
+        assert_eq!(answer.text, full);
+        assert_eq!(answer.text.chars().count(), 425);
+        assert!(answer.final_);
     }
 
     fn tool_call(seq: i64, call_id: &str) -> Record {

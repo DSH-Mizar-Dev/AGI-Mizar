@@ -82,7 +82,12 @@ pub struct NarrativeMachine {
     now: i64,
     instruction: String,
     aside: String,
-    provisional: String,
+    /// Assistant text for the open answer, keyed by record seq so a same-seq
+    /// body replacement overwrites one part instead of concatenating it.
+    provisional_parts: Vec<(i64, String)>,
+    /// Seqs that built the latest segment's answer.
+    last_answer_seqs: Vec<i64>,
+    last_answer_turn: Option<u32>,
     active_answer: Option<NarrativeActiveAnswer>,
     answer_finalized: bool,
     /// A user message has arrived since the last turn boundary.
@@ -110,7 +115,9 @@ impl NarrativeMachine {
             now: 0,
             instruction: String::new(),
             aside: String::new(),
-            provisional: String::new(),
+            provisional_parts: Vec::new(),
+            last_answer_seqs: Vec::new(),
+            last_answer_turn: None,
             active_answer: None,
             answer_finalized: false,
             user_since_boundary: false,
@@ -180,7 +187,7 @@ impl NarrativeMachine {
         kind: InteractionKind,
         detail: Option<&str>,
     ) -> Vec<NarrativeEvent> {
-        let idx = self.ensure_open(self.now);
+        let idx = self.ensure_open(self.now, None);
         self.interaction = Some(kind);
         let phase = match kind {
             InteractionKind::Approval => NarrativePhase::WaitingApproval,
@@ -244,7 +251,7 @@ impl NarrativeMachine {
             self.sync_thinking(self.now);
             return self.emit(loc.seg);
         }
-        let idx = self.ensure_open(self.now);
+        let idx = self.ensure_open(self.now, None);
         self.note_running_phase(idx);
         let action = NarrativeAction {
             id: self.alloc_id(),
@@ -316,7 +323,7 @@ impl NarrativeMachine {
                 return self.emit(loc.seg);
             }
         }
-        let idx = self.ensure_open(self.now);
+        let idx = self.ensure_open(self.now, None);
         self.note_running_phase(idx);
         let action = NarrativeAction {
             id: self.alloc_id(),
@@ -425,6 +432,72 @@ impl NarrativeMachine {
         self.emit(idx)
     }
 
+    /// Apply an engine same-seq body replacement to the answer the phone shows.
+    ///
+    /// `ReplacedBody` is not a new append, so [`Self::on_record`] never sees it.
+    /// A second assistant body with the same `seq` overwrites that part. Before
+    /// the segment settles, a non-final answer already on screen is refreshed.
+    /// After it settles, the final answer is replaced and pushed again.
+    pub fn on_replaced_record(&mut self, record: &Record) -> Vec<NarrativeEvent> {
+        if record.kind != RecordKind::AssistantMessage {
+            return Vec::new();
+        }
+        let Some(text) = record
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            return Vec::new();
+        };
+        if !self.answer_finalized {
+            let known = self
+                .provisional_parts
+                .iter()
+                .any(|(seq, _)| *seq == record.seq);
+            if !known && !self.latest_segment_owns(record) {
+                return Vec::new();
+            }
+            self.note_aside(text, true);
+            if known {
+                self.replace_provisional(record.seq, text);
+            } else if !self.answer_is_busy() {
+                self.provisional_parts.push((record.seq, text.to_string()));
+            } else {
+                return Vec::new();
+            }
+            return self.refresh_nonfinal_answer();
+        }
+        if !self.latest_segment_owns(record) {
+            return Vec::new();
+        }
+        self.note_aside(text, true);
+        self.replace_final_part(record.seq, text);
+        self.emit_final_answer()
+    }
+
+    /// Close live segments that the session record no longer supports.
+    ///
+    /// Historical rows that stayed `starting` or `running` after a later
+    /// segment opened, and any row left open after the session itself stopped,
+    /// are settled here. Missing anchors and a truncated final answer are
+    /// repaired from `records` in the same pass. Nothing is written when the
+    /// snapshot is already consistent.
+    pub fn reconcile_idle(
+        &mut self,
+        session_running: bool,
+        has_pending_interaction: bool,
+        records: &[Record],
+    ) -> bool {
+        heal_narrative_state(
+            &mut self.segments,
+            &mut self.active_answer,
+            session_running,
+            has_pending_interaction,
+            records,
+        )
+    }
+
     fn on_user(&mut self, record: &Record) -> Vec<NarrativeEvent> {
         let mut events = Vec::new();
         if self.should_steer() {
@@ -514,9 +587,12 @@ impl NarrativeMachine {
         let Some(tool) = record.tool.clone() else {
             return Vec::new();
         };
-        // Text before the first tool of a burst was transitional.
-        self.provisional.clear();
-        let idx = self.ensure_open(record.time);
+        // Text before the first tool of a burst was transitional. A settled
+        // answer keeps its parts so a later same-seq replacement can rebuild it.
+        if !self.answer_finalized {
+            self.provisional_parts.clear();
+        }
+        let idx = self.ensure_open(record.time, Some(record.seq));
         if let Some(turn) = record.turn {
             self.turn = Some(turn);
             if let Some(seg) = self.segments.get_mut(idx) {
@@ -569,22 +645,23 @@ impl NarrativeMachine {
             .text
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
         else {
             return Vec::new();
         };
-        self.push_aside(text);
-        let busy = self
-            .open_index()
-            .is_some_and(|idx| segment_has_running(&self.segments[idx]))
-            || self.has_open_suspension();
-        if busy {
+        let known = self
+            .provisional_parts
+            .iter()
+            .any(|(seq, _)| *seq == record.seq);
+        self.note_aside(text, known);
+        if known {
+            self.replace_provisional(record.seq, text);
             return Vec::new();
         }
-        if !self.provisional.is_empty() {
-            self.provisional.push('\n');
+        if self.answer_finalized || self.answer_is_busy() {
+            return Vec::new();
         }
-        self.provisional.push_str(text);
+        self.provisional_parts.push((record.seq, text.to_string()));
         Vec::new()
     }
 
@@ -712,13 +789,14 @@ impl NarrativeMachine {
         if self.blocks_answer() || (final_ && self.answer_finalized) {
             return None;
         }
-        let text = if self.provisional.trim().is_empty() {
+        let built = self.provisional_text();
+        let text = if built.is_empty() {
             self.active_answer
                 .as_ref()
                 .map(|answer| answer.text.clone())
                 .unwrap_or_default()
         } else {
-            self.provisional.trim().to_string()
+            built
         };
         if text.is_empty() {
             return None;
@@ -734,24 +812,135 @@ impl NarrativeMachine {
         let seg = self.segments.last()?;
         let segment_id = seg.segment_id.clone();
         let turn = seg.turn;
+        self.publish_answer(segment_id, turn, text, final_)
+            .into_iter()
+            .next()
+    }
+
+    fn latest_segment_owns(&self, record: &Record) -> bool {
+        let Some(seg) = self.segments.last() else {
+            return false;
+        };
+        let same_turn = record.turn.is_some()
+            && (record.turn == seg.turn || record.turn == self.last_answer_turn);
+        same_turn
+            || self.last_answer_seqs.contains(&record.seq)
+            || seg.anchor_seq.is_some_and(|anchor| record.seq >= anchor)
+    }
+
+    fn answer_is_busy(&self) -> bool {
+        self.open_index()
+            .is_some_and(|idx| segment_has_running(&self.segments[idx]))
+            || self.has_open_suspension()
+    }
+
+    fn replace_provisional(&mut self, seq: i64, text: &str) {
+        if let Some((_, part)) = self
+            .provisional_parts
+            .iter_mut()
+            .find(|(part_seq, _)| *part_seq == seq)
+        {
+            *part = text.to_string();
+        }
+    }
+
+    fn replace_final_part(&mut self, seq: i64, text: &str) {
+        if let Some((_, part)) = self
+            .provisional_parts
+            .iter_mut()
+            .find(|(part_seq, _)| *part_seq == seq)
+        {
+            *part = text.to_string();
+        } else if self.provisional_parts.len() > 1 {
+            self.provisional_parts.push((seq, text.to_string()));
+        } else {
+            self.provisional_parts.clear();
+            self.provisional_parts.push((seq, text.to_string()));
+        }
+        if !self.last_answer_seqs.contains(&seq) {
+            self.last_answer_seqs.push(seq);
+        }
+    }
+
+    fn provisional_text(&self) -> String {
+        self.provisional_parts
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn refresh_nonfinal_answer(&mut self) -> Vec<NarrativeEvent> {
+        let Some(current) = self.active_answer.clone() else {
+            return Vec::new();
+        };
+        if current.final_ {
+            return Vec::new();
+        }
+        let Some(seg) = self.segments.last() else {
+            return Vec::new();
+        };
+        if current.segment_id != seg.segment_id {
+            return Vec::new();
+        }
+        let text = self.provisional_text();
+        if text.is_empty() || text == current.text {
+            return Vec::new();
+        }
+        self.publish_answer(seg.segment_id.clone(), seg.turn, text, false)
+    }
+
+    fn emit_final_answer(&mut self) -> Vec<NarrativeEvent> {
+        let text = self.provisional_text();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self
+            .active_answer
+            .as_ref()
+            .is_some_and(|answer| answer.final_ && answer.text == text)
+        {
+            return Vec::new();
+        }
+        let (segment_id, turn) = if let Some(answer) = &self.active_answer {
+            (answer.segment_id.clone(), answer.turn)
+        } else if let Some(seg) = self.segments.last() {
+            (seg.segment_id.clone(), seg.turn)
+        } else {
+            return Vec::new();
+        };
+        self.publish_answer(segment_id, turn, text, true)
+    }
+
+    fn publish_answer(
+        &mut self,
+        segment_id: String,
+        turn: Option<u32>,
+        text: String,
+        final_: bool,
+    ) -> Vec<NarrativeEvent> {
         self.active_answer = Some(NarrativeActiveAnswer {
             segment_id: segment_id.clone(),
             turn,
             text: text.clone(),
             final_,
         });
+        if !self.provisional_parts.is_empty() {
+            self.last_answer_seqs = self.provisional_parts.iter().map(|(seq, _)| *seq).collect();
+        }
+        self.last_answer_turn = turn;
         if final_ {
             self.answer_finalized = true;
-            self.provisional.clear();
         }
-        Some(NarrativeEvent::Answer(NarrativeAnswerEvent {
+        vec![NarrativeEvent::Answer(NarrativeAnswerEvent {
             session_id: self.session_id.clone(),
             segment_id,
             turn,
             delta: text,
             full: true,
             final_,
-        }))
+        })]
     }
 
     fn blocks_answer(&self) -> bool {
@@ -772,6 +961,33 @@ impl NarrativeMachine {
             self.aside.push('\n');
         }
         self.aside.push_str(&clip);
+        self.truncate_aside();
+    }
+
+    /// A same-seq replacement grows the previous aside line instead of appending
+    /// the truncated body and the full body as two messages.
+    fn note_aside(&mut self, text: &str, replacing: bool) {
+        if !replacing {
+            self.push_aside(text);
+            return;
+        }
+        let clip = clip_chars(text, 240);
+        let trimmed = self.aside.trim();
+        if trimmed.is_empty() || text.starts_with(trimmed) {
+            self.aside = clip;
+            return;
+        }
+        if let Some((head, last)) = self.aside.rsplit_once('\n') {
+            if !last.trim().is_empty() && text.starts_with(last.trim()) {
+                self.aside = format!("{head}\n{clip}");
+                self.truncate_aside();
+                return;
+            }
+        }
+        self.push_aside(text);
+    }
+
+    fn truncate_aside(&mut self) {
         let count = self.aside.chars().count();
         if count > 800 {
             self.aside = self.aside.chars().skip(count - 800).collect();
@@ -785,7 +1001,9 @@ impl NarrativeMachine {
         }
         let segment_id = format!("turn-{}-seg-{}", turn.unwrap_or(0), self.seg_in_turn);
         self.seg_in_turn += 1;
-        self.provisional.clear();
+        self.provisional_parts.clear();
+        self.last_answer_seqs.clear();
+        self.last_answer_turn = None;
         self.aside.clear();
         self.answer_finalized = false;
         self.active_answer = None;
@@ -807,11 +1025,15 @@ impl NarrativeMachine {
         });
     }
 
-    fn ensure_open(&mut self, time: i64) -> usize {
+    fn ensure_open(&mut self, time: i64, anchor_hint: Option<i64>) -> usize {
         if let Some(idx) = self.open_index() {
             return idx;
         }
-        self.open_segment(self.turn, None, time);
+        // A tool that runs after the previous segment settled must anchor on
+        // that tool's seq. iOS places a segment on the turn whose order seq
+        // window contains `anchor_seq`, so `None` floats to the last turn.
+        let anchor = anchor_hint.or_else(|| self.segments.last().and_then(|seg| seg.anchor_seq));
+        self.open_segment(self.turn, anchor, time);
         self.segments.len() - 1
     }
 
@@ -2581,6 +2803,452 @@ fn group_line(
     }
 }
 
+/// Why a still-open segment is being closed.
+#[derive(Clone, Copy)]
+enum SettleMode {
+    /// A later segment already exists. Only `starting` / `running` rows move.
+    Superseded,
+    /// The session is idle. Any live phase, including a wait, can close.
+    Idle,
+}
+
+/// Close `starting` / `running` segments that a later segment has superseded.
+///
+/// The merged view uses this when it has no record log: the row becomes
+/// `interrupted` so a historical zombie cannot keep the stop button up.
+pub fn close_superseded_segments(segments: &mut [TurnNarrativeSegment]) {
+    let _ = close_zombie_segments(segments, true, true, &[]);
+}
+
+/// Three idempotent repairs: close zombie rows, fill missing anchors, and
+/// replace a truncated final answer with the completed assistant body.
+pub fn heal_narrative_state(
+    segments: &mut [TurnNarrativeSegment],
+    active_answer: &mut Option<NarrativeActiveAnswer>,
+    session_running: bool,
+    has_pending_interaction: bool,
+    records: &[Record],
+) -> bool {
+    let mut changed =
+        close_zombie_segments(segments, session_running, has_pending_interaction, records);
+    changed |= backfill_anchors(segments, records);
+    changed |= heal_truncated_answer(segments, active_answer, session_running, records);
+    changed
+}
+
+fn close_zombie_segments(
+    segments: &mut [TurnNarrativeSegment],
+    session_running: bool,
+    has_pending_interaction: bool,
+    records: &[Record],
+) -> bool {
+    let mut changed = false;
+    let last = segments.len().saturating_sub(1);
+    for index in 0..segments.len() {
+        let next_started = segments.get(index + 1).map(|segment| segment.started_at);
+        let phase = segments[index].phase;
+        let superseded =
+            index < last && matches!(phase, NarrativePhase::Starting | NarrativePhase::Running);
+        let idle_live = !session_running
+            && !has_pending_interaction
+            && matches!(
+                phase,
+                NarrativePhase::Starting
+                    | NarrativePhase::Running
+                    | NarrativePhase::WaitingApproval
+                    | NarrativePhase::WaitingUser
+            );
+        if superseded {
+            changed |= settle_segment(
+                &mut segments[index],
+                next_started,
+                records,
+                SettleMode::Superseded,
+            );
+        } else if idle_live {
+            changed |= settle_segment(
+                &mut segments[index],
+                next_started,
+                records,
+                SettleMode::Idle,
+            );
+        }
+    }
+    changed
+}
+
+fn settle_segment(
+    segment: &mut TurnNarrativeSegment,
+    next_started: Option<i64>,
+    records: &[Record],
+    mode: SettleMode,
+) -> bool {
+    let mut changed = false;
+    let phase = desired_phase(segment, records, mode);
+    if segment.phase != phase {
+        segment.phase = phase;
+        changed = true;
+    }
+    if segment.ended_at.is_none() {
+        segment.ended_at = Some(pick_ended_at(segment, next_started, records));
+        changed = true;
+    }
+    let ended = segment.ended_at.unwrap_or(segment.started_at);
+    if stop_segment_thinking(segment, ended) {
+        changed = true;
+    }
+    let item_status = if phase == NarrativePhase::Completed {
+        NarrativeActionStatus::Done
+    } else {
+        NarrativeActionStatus::Interrupted
+    };
+    if settle_running_items(&mut segment.items, item_status, segment.ended_at) {
+        changed = true;
+    }
+    if segment
+        .summary
+        .as_ref()
+        .map(|text| text.trim().is_empty())
+        .unwrap_or(true)
+    {
+        segment.summary = Some(healed_summary(phase, &segment.items));
+        changed = true;
+    }
+    changed
+}
+
+fn desired_phase(
+    segment: &TurnNarrativeSegment,
+    records: &[Record],
+    mode: SettleMode,
+) -> NarrativePhase {
+    match mode {
+        SettleMode::Superseded => {
+            if turn_end_succeeded(records, segment.turn) {
+                NarrativePhase::Completed
+            } else {
+                NarrativePhase::Interrupted
+            }
+        }
+        SettleMode::Idle => {
+            if turn_has_end_or_assistant(records, segment.turn) {
+                NarrativePhase::Completed
+            } else {
+                NarrativePhase::Interrupted
+            }
+        }
+    }
+}
+
+fn turn_end_succeeded(records: &[Record], turn: Option<u32>) -> bool {
+    let Some(turn) = turn else {
+        return false;
+    };
+    records.iter().any(|record| {
+        record.kind == RecordKind::TurnEnd
+            && record.turn == Some(turn)
+            && turn_end_reason_ok(record.text.as_deref())
+    })
+}
+
+fn turn_end_reason_ok(text: Option<&str>) -> bool {
+    let reason = text.unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        reason.as_str(),
+        "" | "completed" | "success" | "done" | "ok" | "stop" | "end_turn" | "finished"
+    )
+}
+
+fn turn_has_end_or_assistant(records: &[Record], turn: Option<u32>) -> bool {
+    let Some(turn) = turn else {
+        return false;
+    };
+    records.iter().any(|record| {
+        record.turn == Some(turn)
+            && (record.kind == RecordKind::TurnEnd
+                || (record.kind == RecordKind::AssistantMessage
+                    && record
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())))
+    })
+}
+
+fn pick_ended_at(
+    segment: &TurnNarrativeSegment,
+    next_started: Option<i64>,
+    records: &[Record],
+) -> i64 {
+    if let Some(turn) = segment.turn {
+        if let Some(end) = records
+            .iter()
+            .rev()
+            .find(|record| record.kind == RecordKind::TurnEnd && record.turn == Some(turn))
+        {
+            return end.time;
+        }
+    }
+    if let Some(item) = segment.items.last() {
+        return item.ended_at.unwrap_or(item.started_at);
+    }
+    next_started.unwrap_or(segment.started_at)
+}
+
+fn stop_segment_thinking(segment: &mut TurnNarrativeSegment, time: i64) -> bool {
+    let Some(thinking) = segment.thinking.as_mut() else {
+        return false;
+    };
+    if !thinking.active {
+        return false;
+    }
+    if let Some(start) = thinking.started_at {
+        thinking.elapsed_ms = Some((time - start).max(0));
+    }
+    thinking.active = false;
+    true
+}
+
+fn settle_running_items(
+    items: &mut [NarrativeAction],
+    status: NarrativeActionStatus,
+    ended_at: Option<i64>,
+) -> bool {
+    let mut changed = false;
+    for item in items {
+        if item.status == NarrativeActionStatus::Running {
+            item.status = status;
+            if item.ended_at.is_none() {
+                item.ended_at = ended_at;
+            }
+            changed = true;
+        }
+        if settle_running_items(&mut item.children, status, ended_at) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn healed_summary(phase: NarrativePhase, items: &[NarrativeAction]) -> String {
+    match phase {
+        NarrativePhase::Interrupted if items.is_empty() => "已中止：尚未完成当前任务".to_string(),
+        NarrativePhase::Interrupted => "已中止：已完成部分操作，尚未收尾".to_string(),
+        NarrativePhase::Completed
+            if items.iter().any(|item| {
+                item.kind == NarrativeActionKind::Command
+                    || item
+                        .children
+                        .iter()
+                        .any(|child| child.kind == NarrativeActionKind::Command)
+            }) =>
+        {
+            "已完成相关命令".to_string()
+        }
+        _ => "已完成你的请求".to_string(),
+    }
+}
+
+fn backfill_anchors(segments: &mut [TurnNarrativeSegment], records: &[Record]) -> bool {
+    let mut changed = false;
+    for segment in segments.iter_mut() {
+        if segment.anchor_seq.is_some() {
+            continue;
+        }
+        let Some(seq) = anchor_for_segment(segment, records) else {
+            continue;
+        };
+        segment.anchor_seq = Some(seq);
+        changed = true;
+    }
+    changed
+}
+
+fn anchor_for_segment(segment: &TurnNarrativeSegment, records: &[Record]) -> Option<i64> {
+    if let Some(turn) = segment.turn {
+        let mut matching: Vec<&Record> = records
+            .iter()
+            .filter(|record| record.turn == Some(turn))
+            .collect();
+        if !matching.is_empty() {
+            matching.sort_by_key(|record| record.seq);
+            if let Some(user) = matching
+                .iter()
+                .find(|record| record.kind == RecordKind::UserMessage)
+            {
+                return Some(user.seq);
+            }
+            return Some(matching[0].seq);
+        }
+    }
+    nearest_record_before(segment.started_at, records)
+}
+
+fn nearest_record_before(started_at: i64, records: &[Record]) -> Option<i64> {
+    let mut best_user: Option<&Record> = None;
+    let mut best_any: Option<&Record> = None;
+    for record in records {
+        if record.time > started_at {
+            continue;
+        }
+        if nearer(record, best_any) {
+            best_any = Some(record);
+        }
+        if record.kind == RecordKind::UserMessage && nearer(record, best_user) {
+            best_user = Some(record);
+        }
+    }
+    best_user.or(best_any).map(|record| record.seq)
+}
+
+fn nearer(candidate: &Record, best: Option<&Record>) -> bool {
+    match best {
+        None => true,
+        Some(prev) => {
+            candidate.time > prev.time || (candidate.time == prev.time && candidate.seq >= prev.seq)
+        }
+    }
+}
+
+fn heal_truncated_answer(
+    segments: &[TurnNarrativeSegment],
+    active_answer: &mut Option<NarrativeActiveAnswer>,
+    session_running: bool,
+    records: &[Record],
+) -> bool {
+    let Some(answer) = active_answer.as_mut() else {
+        return false;
+    };
+    let segment = segments
+        .iter()
+        .find(|segment| segment.segment_id == answer.segment_id);
+    let settled = segment.is_some_and(|segment| {
+        segment.ended_at.is_some()
+            || matches!(
+                segment.phase,
+                NarrativePhase::Completed | NarrativePhase::Interrupted | NarrativePhase::Stalled
+            )
+    });
+    if !(settled || answer.final_ || !session_running) {
+        return false;
+    }
+    let turn = answer
+        .turn
+        .or_else(|| segment.and_then(|segment| segment.turn));
+    let anchor = segment.and_then(|segment| segment.anchor_seq);
+    let next_anchor = segment.and_then(|segment| {
+        let index = segments
+            .iter()
+            .position(|item| item.segment_id == segment.segment_id)?;
+        segments
+            .iter()
+            .skip(index + 1)
+            .find_map(|item| item.anchor_seq)
+    });
+    let Some(record) = latest_post_tool_assistant(records, turn, anchor, next_anchor) else {
+        return false;
+    };
+    let complete = record.text.as_deref().unwrap_or("").trim();
+    let current = answer.text.trim();
+    if complete.chars().count() <= current.chars().count() {
+        return false;
+    }
+    let grew_from_prefix = current.is_empty() || complete.starts_with(current);
+    let latest_and_longer = is_latest_completed_turn(segments, turn, records);
+    if !(grew_from_prefix || latest_and_longer) {
+        return false;
+    }
+    answer.text = complete.to_string();
+    true
+}
+
+fn is_latest_completed_turn(
+    segments: &[TurnNarrativeSegment],
+    turn: Option<u32>,
+    records: &[Record],
+) -> bool {
+    let Some(turn) = turn else {
+        return false;
+    };
+    let from_segments = segments.iter().filter_map(|segment| segment.turn).max();
+    let from_records = records.iter().filter_map(|record| record.turn).max();
+    let latest = match (from_segments, from_records) {
+        (Some(left), Some(right)) => left.max(right),
+        (Some(turn), None) | (None, Some(turn)) => turn,
+        (None, None) => return false,
+    };
+    if turn != latest {
+        return false;
+    }
+    let settled = segments.iter().any(|segment| {
+        segment.turn == Some(turn)
+            && matches!(
+                segment.phase,
+                NarrativePhase::Completed | NarrativePhase::Interrupted | NarrativePhase::Stalled
+            )
+    });
+    let ended = records
+        .iter()
+        .any(|record| record.kind == RecordKind::TurnEnd && record.turn == Some(turn));
+    settled || ended
+}
+
+fn latest_post_tool_assistant(
+    records: &[Record],
+    turn: Option<u32>,
+    anchor: Option<i64>,
+    next_anchor: Option<i64>,
+) -> Option<&Record> {
+    let mut chosen = answer_records(records, turn, anchor, next_anchor);
+    chosen.sort_by_key(|record| record.seq);
+    let mut saw_tool = false;
+    let mut post_tool: Option<&Record> = None;
+    let mut last_assistant: Option<&Record> = None;
+    for record in chosen {
+        if matches!(record.kind, RecordKind::ToolCall | RecordKind::ToolResult) {
+            saw_tool = true;
+        }
+        if record.kind != RecordKind::AssistantMessage {
+            continue;
+        }
+        let text = record.text.as_deref().map(str::trim).unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        last_assistant = Some(record);
+        if saw_tool {
+            post_tool = Some(record);
+        }
+    }
+    post_tool.or(last_assistant)
+}
+
+fn answer_records(
+    records: &[Record],
+    turn: Option<u32>,
+    anchor: Option<i64>,
+    next_anchor: Option<i64>,
+) -> Vec<&Record> {
+    let in_range = |record: &Record| {
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        record.seq >= anchor && next_anchor.is_none_or(|end| record.seq < end)
+    };
+    let same_turn = |record: &Record| turn.is_some_and(|turn| record.turn == Some(turn));
+    let both: Vec<&Record> = records
+        .iter()
+        .filter(|record| same_turn(record) && (anchor.is_none() || in_range(record)))
+        .collect();
+    if !both.is_empty() {
+        return both;
+    }
+    let by_turn: Vec<&Record> = records.iter().filter(|record| same_turn(record)).collect();
+    if !by_turn.is_empty() {
+        return by_turn;
+    }
+    records.iter().filter(|record| in_range(record)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3035,5 +3703,147 @@ mod tests {
         assert_eq!(item.kind, NarrativeActionKind::Tool);
         assert_eq!(item.status, NarrativeActionStatus::Failed);
         assert_eq!(item.past_text, "Could not finish the Notes action");
+    }
+
+    fn full_reply() -> String {
+        let prefix = "截至 **22:53";
+        let mut text = String::from(prefix);
+        while text.chars().count() < 425 {
+            text.push('答');
+        }
+        text
+    }
+
+    #[test]
+    fn a_same_seq_assistant_replacement_refreshes_the_answer_before_and_after_settle() {
+        let full = full_reply();
+        assert_eq!(full.chars().count(), 425);
+        assert!(full.starts_with("截至 **22:53"));
+
+        let mut folded = machine(NarrativeLocale::Zh);
+        folded.on_record(&user(1, 1_000, 45, "现在几点"));
+        folded.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        folded.on_record(&assistant(8, 1_300, 45, &full));
+        let settled = folded.on_turn_settled(State::Done, None, false);
+        let answer = answers(&settled);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, full);
+        assert!(!answer[0].delta.contains('\n'));
+
+        let mut before = machine(NarrativeLocale::Zh);
+        before.on_record(&user(1, 1_000, 45, "现在几点"));
+        before.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        let replaced_early = before.on_replaced_record(&assistant(8, 1_500, 45, &full));
+        assert!(
+            answers(&replaced_early).is_empty(),
+            "no answer is on screen yet, so the part is stored for settlement"
+        );
+        let settled = before.on_turn_settled(State::Done, None, false);
+        let answer = answers(&settled);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, full);
+        assert!(answer[0].full);
+        assert!(answer[0].final_);
+        assert_eq!(
+            before
+                .snapshot()
+                .active_answer
+                .as_ref()
+                .map(|item| item.text.as_str()),
+            Some(full.as_str())
+        );
+
+        let mut streaming = machine(NarrativeLocale::Zh);
+        streaming.on_record(&user(1, 1_000, 45, "现在几点"));
+        streaming.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        let asked = streaming.on_interaction_requested(InteractionKind::Question, None);
+        assert_eq!(answers(&asked)[0].delta, "截至 **22:53");
+        assert!(!answers(&asked)[0].final_);
+        let refreshed = streaming.on_replaced_record(&assistant(8, 1_500, 45, &full));
+        let answer = answers(&refreshed);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, full);
+        assert!(answer[0].full);
+        assert!(!answer[0].final_);
+        assert_eq!(
+            streaming
+                .snapshot()
+                .active_answer
+                .as_ref()
+                .map(|item| item.text.as_str()),
+            Some(full.as_str())
+        );
+
+        let mut after = machine(NarrativeLocale::Zh);
+        after.on_record(&user(1, 1_000, 45, "现在几点"));
+        after.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        let settled = after.on_turn_settled(State::Done, None, false);
+        assert_eq!(answers(&settled)[0].delta, "截至 **22:53");
+        assert!(answers(&settled)[0].final_);
+        let refreshed = after.on_replaced_record(&assistant(8, 1_800, 45, &full));
+        let answer = answers(&refreshed);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, full);
+        assert!(answer[0].full);
+        assert!(answer[0].final_);
+        let active = after
+            .snapshot()
+            .active_answer
+            .expect("the final answer stays");
+        assert_eq!(active.text, full);
+        assert!(active.final_);
+        assert_eq!(active.text.chars().count(), 425);
+    }
+
+    #[test]
+    fn a_tool_burst_after_a_settled_turn_anchors_the_steered_segment() {
+        let mut session = machine(NarrativeLocale::Zh);
+        session.on_record(&user(10, 1_000, 4, "先做完"));
+        session.on_record(&assistant(11, 1_200, 4, "做好了"));
+        session.on_turn_settled(State::Done, None, false);
+        assert_eq!(
+            session.snapshot().segments[0].phase,
+            NarrativePhase::Completed
+        );
+        assert_eq!(session.snapshot().segments[0].anchor_seq, Some(10));
+
+        session.on_record(&call(
+            30,
+            2_000,
+            5,
+            "c1",
+            "shell",
+            r#"{"command":"git status --short"}"#,
+        ));
+        session.on_record(&call(
+            31,
+            2_100,
+            5,
+            "c2",
+            "shell",
+            r#"{"command":"git diff"}"#,
+        ));
+        let mid = session.snapshot();
+        assert_eq!(mid.segments.len(), 2);
+        assert_eq!(mid.segments[1].anchor_seq, Some(30));
+
+        session.on_record(&user(40, 3_000, 6, "换个做法"));
+        let segs = session.snapshot().segments;
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1].anchor_seq, Some(30));
+        assert_ne!(segs[1].anchor_seq, None);
+        assert_eq!(segs[1].phase, NarrativePhase::Interrupted);
+        assert_eq!(segs[2].anchor_seq, Some(40));
+    }
+
+    #[test]
+    fn an_open_without_a_record_seq_inherits_the_previous_anchor() {
+        let mut session = machine(NarrativeLocale::Zh);
+        session.on_record(&user(10, 1_000, 1, "先看一下"));
+        session.on_record(&assistant(11, 1_200, 1, "看完了"));
+        session.on_turn_settled(State::Done, None, false);
+        session.on_interaction_requested(InteractionKind::Approval, None);
+        assert_eq!(session.snapshot().segments.len(), 2);
+        assert_eq!(session.snapshot().segments[1].anchor_seq, Some(10));
     }
 }

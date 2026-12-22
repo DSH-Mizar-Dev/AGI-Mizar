@@ -2280,6 +2280,23 @@ impl MizarServer {
                 if !listed && !self.known_delegated_child(&key) {
                     return ServerFrame::error(Some(id), ErrorCode::RemoteError, "UNKNOWN_SESSION");
                 }
+                let cached = self.core.retained_records(&key);
+                let records = if !cached.is_empty() {
+                    cached
+                } else if let Some(engine) = self.core.engine(key.engine) {
+                    match engine.records(&key, 400, None).await {
+                        Ok(page) => page,
+                        Err(error) => {
+                            tracing::debug!(
+                                "session.narrative records for {key} were not read: {error}"
+                            );
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                self.core.reconcile_narrative_with_records(&key, &records);
                 match serde_json::to_value(self.core.narrative_snapshot(&key)) {
                     Ok(value) => ServerFrame::ok(id, value),
                     Err(error) => ServerFrame::error(
@@ -8749,6 +8766,23 @@ mod tests {
                 .send(EngineEvent::RecordAppended { session, record });
         }
 
+        fn insert_session(&self, session: Session) {
+            self.sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(session);
+        }
+
+        /// Put a record where `records()` can read it without telling the kernel.
+        fn stage(&self, session: SessionKey, record: agi_protocol::Record) {
+            self.records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(session)
+                .or_default()
+                .push(record);
+        }
+
         fn archive(&self, session: SessionKey) {
             self.sessions
                 .lock()
@@ -9416,6 +9450,197 @@ mod tests {
             matches!(missing_messages, ServerFrame::Error { .. }),
             "a random id is still an error, got {missing_messages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_narrative_heals_a_corrupt_snapshot_before_the_cache_has_records() {
+        use agi_protocol::{
+            NarrativeAction, NarrativeActionKind, NarrativeActionStatus, NarrativeActiveAnswer,
+            NarrativePhase, NarrativeThinking, SessionNarrativeSnapshot, TurnNarrativeSegment,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Scripted::new();
+        let key = SessionKey::new(EngineId::Dsh, "ses_d67391b83ffddal2IkO4E8AvG9");
+        engine.insert_session(Session::bare(key.clone(), 1));
+        let prefix = "截至 **22:53";
+        let mut full = String::from(prefix);
+        while full.chars().count() < 425 {
+            full.push('答');
+        }
+        let user = agi_protocol::Record {
+            seq: 450,
+            time: 45_000,
+            turn: Some(45),
+            step: None,
+            kind: RecordKind::UserMessage,
+            text: Some("现在几点".to_string()),
+            tool: None,
+        };
+        let assistant = agi_protocol::Record {
+            seq: 453,
+            time: 45_300,
+            turn: Some(45),
+            step: None,
+            kind: RecordKind::AssistantMessage,
+            text: Some(full.clone()),
+            tool: None,
+        };
+        let turn_end = agi_protocol::Record {
+            seq: 454,
+            time: 45_400,
+            turn: Some(45),
+            step: None,
+            kind: RecordKind::TurnEnd,
+            text: Some("success".to_string()),
+            tool: None,
+        };
+        engine.stage(key.clone(), user);
+        engine.stage(
+            key.clone(),
+            agi_protocol::Record {
+                seq: 451,
+                time: 45_100,
+                turn: Some(45),
+                step: None,
+                kind: RecordKind::ToolCall,
+                text: None,
+                tool: Some(agi_protocol::domain::ToolInfo {
+                    call_id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: Some(r#"{"command":"date"}"#.to_string()),
+                    output: None,
+                }),
+            },
+        );
+        engine.stage(key.clone(), assistant);
+        engine.stage(key.clone(), turn_end);
+
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.load_preferences(dir.path().join("preferences.json"));
+        core.start().await;
+        assert!(
+            core.snapshot()
+                .sessions
+                .iter()
+                .any(|session| session.key == key),
+            "the idle session is listed before the narrative read"
+        );
+        assert!(core.retained_records(&key).is_empty());
+
+        let snapshot = SessionNarrativeSnapshot {
+            session_id: key.to_string(),
+            revision: 4,
+            segments: vec![
+                TurnNarrativeSegment {
+                    segment_id: "turn-9-seg-0".to_string(),
+                    turn: Some(9),
+                    anchor_seq: Some(90),
+                    phase: NarrativePhase::Running,
+                    focus: "正在执行".to_string(),
+                    summary: None,
+                    started_at: 9_000,
+                    ended_at: None,
+                    thinking: Some(NarrativeThinking {
+                        active: true,
+                        started_at: Some(9_000),
+                        elapsed_ms: None,
+                    }),
+                    items: vec![NarrativeAction {
+                        id: "act-cmd".to_string(),
+                        kind: NarrativeActionKind::Command,
+                        status: NarrativeActionStatus::Running,
+                        present_text: "正在执行 date".to_string(),
+                        past_text: "已执行 date".to_string(),
+                        target: None,
+                        file_ext: None,
+                        line_range: None,
+                        added_lines: None,
+                        deleted_lines: None,
+                        started_at: 9_100,
+                        ended_at: None,
+                        long_running: true,
+                        delegation: None,
+                        children: Vec::new(),
+                        needs_gloss: false,
+                    }],
+                },
+                TurnNarrativeSegment {
+                    segment_id: "turn-45-seg-0".to_string(),
+                    turn: Some(45),
+                    anchor_seq: None,
+                    phase: NarrativePhase::Running,
+                    focus: "正在回答".to_string(),
+                    summary: None,
+                    started_at: 45_000,
+                    ended_at: None,
+                    thinking: Some(NarrativeThinking {
+                        active: true,
+                        started_at: Some(45_000),
+                        elapsed_ms: None,
+                    }),
+                    items: Vec::new(),
+                },
+            ],
+            active_answer: Some(NarrativeActiveAnswer {
+                segment_id: "turn-45-seg-0".to_string(),
+                turn: Some(45),
+                text: prefix.to_string(),
+                final_: true,
+            }),
+            provenance: None,
+        };
+        core.narrative_store()
+            .save_snapshot(&key, &snapshot)
+            .unwrap();
+
+        let store = DeviceStore::open(dir.path().join("devices.json"), "Studio").unwrap();
+        let phone = store.issue("Phone", Some("iPhone".into())).unwrap().device;
+        let server = MizarServer::new(Arc::clone(&core), store, "/tmp/work");
+        let narrative = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "n",
+                        "session.narrative",
+                        json!({ "sessionId": key.to_string() }),
+                    ),
+                )
+                .await,
+        );
+        assert_eq!(narrative["activeAnswer"]["text"], json!(full));
+        assert_eq!(narrative["activeAnswer"]["final"], json!(true));
+        let segments = narrative["segments"].as_array().unwrap();
+        assert!(segments.iter().all(|segment| {
+            !matches!(
+                segment["phase"].as_str(),
+                Some("starting" | "running" | "waiting_approval" | "waiting_user")
+            )
+        }));
+        assert!(segments
+            .iter()
+            .all(|segment| !segment["anchorSeq"].is_null()));
+        assert_eq!(segments[1]["anchorSeq"], json!(450));
+        let stored = core.narrative_store().load_snapshot(&key).unwrap();
+        assert_eq!(stored.revision, 5);
+        assert_eq!(stored.active_answer.unwrap().text, full);
+
+        let again = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "n2",
+                        "session.narrative",
+                        json!({ "sessionId": key.to_string() }),
+                    ),
+                )
+                .await,
+        );
+        assert_eq!(again["revision"], json!(5));
     }
 
     #[tokio::test]

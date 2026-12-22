@@ -8,14 +8,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 
+use agi_layout::narrative::{close_superseded_segments, heal_narrative_state};
 use agi_layout::{
     focus_category, FocusThrottle, NarrativeEvent, NarrativeMachine, Narrator, NarratorInput,
     RuleNarrator, CLOUD_NARRATOR_TIMEOUT,
 };
 use agi_protocol::domain::{InteractionKind, Record, RecordKind};
 use agi_protocol::{
-    DelegationProvenance, NarrativeActionKind, NarrativeLocale, NarrativePhase, SessionKey,
-    SessionNarrativeSnapshot,
+    DelegationProvenance, NarrativeActionKind, NarrativeAnswerEvent, NarrativeLocale,
+    NarrativePhase, SessionKey, SessionNarrativeSnapshot,
 };
 use tokio::sync::broadcast;
 
@@ -227,6 +228,132 @@ impl NarrativeHub {
         if let Some(settle) = job.1 {
             self.spawn_settle(settle);
         }
+    }
+
+    /// Apply a same-seq assistant body replacement.
+    ///
+    /// The live machine handles a turn it has already folded. A turn that only
+    /// exists in the restored history — the machine was created empty — updates
+    /// that snapshot's answer and is broadcast as a final full answer.
+    pub fn on_replaced_record(self: &Arc<Self>, session: &SessionKey, record: &Record) {
+        if record.kind != RecordKind::AssistantMessage {
+            return;
+        }
+        let Some(text) = record
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        else {
+            return;
+        };
+        let prepared = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let slot = self.ensure_slot(&mut slots, session);
+            let mut events = slot.machine.on_replaced_record(record);
+            let live_empty = slot.machine.snapshot().segments.is_empty();
+            if events.is_empty() && live_empty {
+                let current = slot.history.active_answer.as_ref().map(|answer| {
+                    agi_protocol::NarrativeActiveAnswer {
+                        segment_id: answer.segment_id.clone(),
+                        turn: answer.turn,
+                        text: answer.text.clone(),
+                        final_: answer.final_,
+                    }
+                });
+                let apply = current.as_ref().is_some_and(|probe| {
+                    history_owns_answer(probe, &slot.history.segments, record)
+                        && replaced_body_is_newer(&probe.text, text)
+                });
+                if apply {
+                    let answer = slot
+                        .history
+                        .active_answer
+                        .as_mut()
+                        .expect("the answer was copied above");
+                    answer.text = text.to_string();
+                    answer.final_ = true;
+                    slot.base_revision = slot.base_revision.saturating_add(1);
+                    events.push(NarrativeEvent::Answer(NarrativeAnswerEvent {
+                        session_id: session.to_string(),
+                        segment_id: answer.segment_id.clone(),
+                        turn: answer.turn,
+                        delta: text.to_string(),
+                        full: true,
+                        final_: true,
+                    }));
+                }
+            }
+            if events.is_empty() {
+                return;
+            }
+            let view = merged(session, slot);
+            let provenance = slot.provenance.clone();
+            (events, view, provenance)
+        };
+        self.save(session, &prepared.1);
+        self.broadcast(prepared.0, prepared.2);
+    }
+
+    /// Repair a restored or live snapshot. Returns whether anything changed.
+    ///
+    /// A session with no in-memory slot is healed from the persisted file.
+    /// The revision moves, and the file is rewritten, only when a pass edits
+    /// a segment or the active answer.
+    pub fn reconcile_session(
+        &self,
+        session: &SessionKey,
+        session_running: bool,
+        has_pending_interaction: bool,
+        records: &[Record],
+    ) -> bool {
+        let saved = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = slots.get_mut(session) {
+                let history_changed = heal_narrative_state(
+                    &mut slot.history.segments,
+                    &mut slot.history.active_answer,
+                    session_running,
+                    has_pending_interaction,
+                    records,
+                );
+                let machine_changed =
+                    slot.machine
+                        .reconcile_idle(session_running, has_pending_interaction, records);
+                if !history_changed && !machine_changed {
+                    return false;
+                }
+                slot.base_revision = slot.base_revision.saturating_add(1);
+                Some(merged(session, slot))
+            } else {
+                None
+            }
+        };
+        if let Some(view) = saved {
+            self.save(session, &view);
+            return true;
+        }
+        let Some(mut stored) = self.store.load_snapshot(session) else {
+            return false;
+        };
+        if !heal_narrative_state(
+            &mut stored.segments,
+            &mut stored.active_answer,
+            session_running,
+            has_pending_interaction,
+            records,
+        ) {
+            return false;
+        }
+        stored.revision = stored.revision.saturating_add(1);
+        self.save(session, &stored);
+        true
     }
 
     pub fn on_interaction_requested(
@@ -517,7 +644,19 @@ fn merged(session: &SessionKey, slot: &Slot) -> SessionNarrativeSnapshot {
             segments.push(segment.clone());
         }
     }
+    let live_segments_empty = live.segments.is_empty();
     segments.extend(live.segments);
+    close_superseded_segments(&mut segments);
+    // A cold machine has no answer of its own. Keep the one the previous
+    // process saved. Once this process opens a segment, that older answer is
+    // stale and must not leak into the new row.
+    let active_answer = if live.active_answer.is_some() {
+        live.active_answer
+    } else if live_segments_empty {
+        slot.history.active_answer.clone()
+    } else {
+        None
+    };
     SessionNarrativeSnapshot {
         session_id: if live.session_id.is_empty() {
             session.to_string()
@@ -526,9 +665,39 @@ fn merged(session: &SessionKey, slot: &Slot) -> SessionNarrativeSnapshot {
         },
         revision: slot.base_revision.saturating_add(live.revision),
         segments,
-        active_answer: live.active_answer,
+        active_answer,
         provenance: slot.provenance.clone().or(live.provenance),
     }
+}
+
+fn history_owns_answer(
+    answer: &agi_protocol::NarrativeActiveAnswer,
+    segments: &[agi_protocol::TurnNarrativeSegment],
+    record: &Record,
+) -> bool {
+    if answer.turn.is_some() && answer.turn == record.turn {
+        return true;
+    }
+    let segment = segments
+        .iter()
+        .rev()
+        .find(|segment| segment.segment_id == answer.segment_id)
+        .or_else(|| segments.last());
+    let Some(segment) = segment else {
+        return false;
+    };
+    if record.turn.is_some() && record.turn == segment.turn {
+        return true;
+    }
+    segment
+        .anchor_seq
+        .is_some_and(|anchor| record.seq >= anchor)
+}
+
+fn replaced_body_is_newer(current: &str, incoming: &str) -> bool {
+    let current = current.trim();
+    let incoming = incoming.trim();
+    incoming != current && incoming.chars().count() > current.chars().count()
 }
 
 fn empty_snapshot(
@@ -574,5 +743,353 @@ fn focus_of(snapshot: &SessionNarrativeSnapshot) -> Option<String> {
         None
     } else {
         Some(focus.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agi_protocol::domain::{Record, RecordKind, ToolInfo};
+    use agi_protocol::engine::EngineId;
+    use agi_protocol::{
+        NarrativeAction, NarrativeActionKind, NarrativeActionStatus, NarrativeActiveAnswer,
+        NarrativePhase, NarrativeThinking, SessionKey, SessionNarrativeSnapshot,
+        TurnNarrativeSegment,
+    };
+
+    use super::*;
+    use crate::narrative_store::NarrativeStore;
+
+    fn full_reply() -> String {
+        let mut text = String::from("截至 **22:53");
+        while text.chars().count() < 425 {
+            text.push('答');
+        }
+        text
+    }
+
+    fn key() -> SessionKey {
+        SessionKey::new(EngineId::Opencode, "ses_d67391b83ffddal2IkO4E8AvG9")
+    }
+
+    fn record(
+        seq: i64,
+        time: i64,
+        turn: Option<u32>,
+        kind: RecordKind,
+        text: Option<&str>,
+    ) -> Record {
+        Record {
+            seq,
+            time,
+            turn,
+            step: None,
+            kind,
+            text: text.map(str::to_string),
+            tool: None,
+        }
+    }
+
+    fn tool(seq: i64, time: i64, turn: u32, kind: RecordKind) -> Record {
+        Record {
+            tool: Some(ToolInfo {
+                call_id: format!("call-{seq}"),
+                name: "bash".to_string(),
+                arguments: Some(r#"{"command":"git status"}"#.to_string()),
+                output: (kind == RecordKind::ToolResult).then(|| "ok".to_string()),
+            }),
+            ..record(seq, time, Some(turn), kind, None)
+        }
+    }
+
+    fn action(id: &str, status: NarrativeActionStatus, started: i64) -> NarrativeAction {
+        NarrativeAction {
+            id: id.to_string(),
+            kind: NarrativeActionKind::Command,
+            status,
+            present_text: "正在执行 git status".to_string(),
+            past_text: "已执行 git status".to_string(),
+            target: Some("git status".to_string()),
+            file_ext: None,
+            line_range: None,
+            added_lines: None,
+            deleted_lines: None,
+            started_at: started,
+            ended_at: None,
+            long_running: true,
+            delegation: None,
+            children: Vec::new(),
+            needs_gloss: false,
+        }
+    }
+
+    fn segment(
+        id: &str,
+        turn: Option<u32>,
+        anchor: Option<i64>,
+        phase: NarrativePhase,
+        started: i64,
+        items: Vec<NarrativeAction>,
+    ) -> TurnNarrativeSegment {
+        let live = matches!(
+            phase,
+            NarrativePhase::Starting
+                | NarrativePhase::Running
+                | NarrativePhase::WaitingApproval
+                | NarrativePhase::WaitingUser
+        );
+        TurnNarrativeSegment {
+            segment_id: id.to_string(),
+            turn,
+            anchor_seq: anchor,
+            phase,
+            focus: "正在处理".to_string(),
+            summary: (!live).then(|| "已完成".to_string()),
+            started_at: started,
+            ended_at: (!live).then_some(started + 10),
+            thinking: Some(NarrativeThinking {
+                active: live,
+                started_at: Some(started),
+                elapsed_ms: None,
+            }),
+            items,
+        }
+    }
+
+    fn corrupted_snapshot(answer: &str) -> SessionNarrativeSnapshot {
+        let mut command = action("act-cmd", NarrativeActionStatus::Running, 9_100);
+        command.children = vec![action(
+            "act-cmd-child",
+            NarrativeActionStatus::Running,
+            9_150,
+        )];
+        SessionNarrativeSnapshot {
+            session_id: key().to_string(),
+            revision: 12,
+            segments: vec![
+                segment(
+                    "turn-6-seg-2",
+                    Some(6),
+                    None,
+                    NarrativePhase::Completed,
+                    6_000,
+                    Vec::new(),
+                ),
+                segment(
+                    "turn-8-seg-1",
+                    None,
+                    None,
+                    NarrativePhase::Completed,
+                    8_500,
+                    Vec::new(),
+                ),
+                segment(
+                    "turn-9-seg-0",
+                    Some(9),
+                    Some(90),
+                    NarrativePhase::Running,
+                    9_000,
+                    vec![command],
+                ),
+                segment(
+                    "turn-45-seg-0",
+                    Some(45),
+                    Some(450),
+                    NarrativePhase::Running,
+                    45_000,
+                    Vec::new(),
+                ),
+            ],
+            active_answer: Some(NarrativeActiveAnswer {
+                segment_id: "turn-45-seg-0".to_string(),
+                turn: Some(45),
+                text: answer.to_string(),
+                final_: true,
+            }),
+            provenance: None,
+        }
+    }
+
+    fn session_records(full: &str) -> Vec<Record> {
+        vec![
+            record(60, 5_900, Some(6), RecordKind::TurnStart, None),
+            record(62, 6_000, Some(6), RecordKind::UserMessage, Some("第六问")),
+            record(81, 8_000, Some(8), RecordKind::UserMessage, Some("第八问")),
+            tool(84, 8_400, 8, RecordKind::ToolCall),
+            record(90, 9_000, Some(9), RecordKind::UserMessage, Some("第九问")),
+            tool(91, 9_100, 9, RecordKind::ToolCall),
+            record(92, 9_900, Some(9), RecordKind::TurnEnd, Some("success")),
+            record(
+                450,
+                45_000,
+                Some(45),
+                RecordKind::UserMessage,
+                Some("现在几点"),
+            ),
+            tool(451, 45_100, 45, RecordKind::ToolCall),
+            tool(452, 45_200, 45, RecordKind::ToolResult),
+            record(
+                453,
+                45_300,
+                Some(45),
+                RecordKind::AssistantMessage,
+                Some(full),
+            ),
+            record(454, 45_400, Some(45), RecordKind::TurnEnd, Some("success")),
+        ]
+    }
+
+    fn live(phase: NarrativePhase) -> bool {
+        matches!(
+            phase,
+            NarrativePhase::Starting
+                | NarrativePhase::Running
+                | NarrativePhase::WaitingApproval
+                | NarrativePhase::WaitingUser
+        )
+    }
+
+    #[test]
+    fn reconcile_heals_the_opencode_snapshot_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NarrativeStore::new());
+        store.bind(dir.path().join("narratives"));
+        let hub = NarrativeHub::new(Arc::clone(&store));
+        let full = full_reply();
+        let session = key();
+        store
+            .save_snapshot(&session, &corrupted_snapshot("截至 **22:53"))
+            .unwrap();
+
+        let changed = hub.reconcile_session(&session, false, false, &session_records(&full));
+        assert!(changed, "the three corruptions are a real edit");
+
+        let healed = store
+            .load_snapshot(&session)
+            .expect("the healed snapshot is persisted");
+        assert_eq!(healed.revision, 13);
+        assert!(
+            healed.segments.iter().all(|segment| !live(segment.phase)),
+            "no live segment remains: {healed:?}"
+        );
+        assert!(
+            healed
+                .segments
+                .iter()
+                .all(|segment| segment.anchor_seq.is_some()),
+            "every segment has an anchor: {healed:?}"
+        );
+        assert_eq!(
+            healed
+                .segments
+                .iter()
+                .find(|segment| segment.segment_id == "turn-6-seg-2")
+                .and_then(|segment| segment.anchor_seq),
+            Some(62)
+        );
+        assert_eq!(
+            healed
+                .segments
+                .iter()
+                .find(|segment| segment.segment_id == "turn-8-seg-1")
+                .and_then(|segment| segment.anchor_seq),
+            Some(81)
+        );
+        let turn9 = healed
+            .segments
+            .iter()
+            .find(|segment| segment.segment_id == "turn-9-seg-0")
+            .expect("turn 9");
+        assert_eq!(turn9.phase, NarrativePhase::Completed);
+        assert_eq!(turn9.anchor_seq, Some(90));
+        assert_eq!(turn9.ended_at, Some(9_900));
+        assert!(turn9.summary.as_ref().is_some_and(|text| !text.is_empty()));
+        assert!(!turn9.thinking.as_ref().unwrap().active);
+        assert_eq!(turn9.items[0].status, NarrativeActionStatus::Done);
+        assert_eq!(
+            turn9.items[0].children[0].status,
+            NarrativeActionStatus::Done
+        );
+        let answer = healed.active_answer.expect("the answer is kept");
+        assert_eq!(answer.text, full);
+        assert_eq!(answer.text.chars().count(), 425);
+        assert!(answer.final_);
+        assert_eq!(answer.segment_id, "turn-45-seg-0");
+
+        let view = hub.snapshot(&session);
+        assert_eq!(
+            view.active_answer.as_ref().map(|item| item.text.as_str()),
+            Some(full.as_str())
+        );
+        assert!(view.segments.iter().all(|segment| !live(segment.phase)));
+
+        assert!(!hub.reconcile_session(&session, false, false, &session_records(&full)));
+        assert_eq!(
+            store.load_snapshot(&session).unwrap().revision,
+            13,
+            "a second pass does not rewrite the file"
+        );
+    }
+
+    #[test]
+    fn a_cold_machine_keeps_the_persisted_answer_until_it_opens_a_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NarrativeStore::new());
+        store.bind(dir.path().join("narratives"));
+        let hub = NarrativeHub::new(store);
+        let session = SessionKey::new(EngineId::Dsh, "kept");
+        let mut snapshot = corrupted_snapshot("截至 **22:53");
+        snapshot.session_id = session.to_string();
+        snapshot.segments.truncate(1);
+        snapshot.segments[0].phase = NarrativePhase::Completed;
+        snapshot.segments[0].anchor_seq = Some(1);
+        hub.store.save_snapshot(&session, &snapshot).unwrap();
+
+        hub.on_interaction_resolved(&session);
+        let kept = hub.snapshot(&session);
+        assert_eq!(
+            kept.active_answer.as_ref().map(|item| item.text.as_str()),
+            Some("截至 **22:53")
+        );
+
+        let user = record(10, 10_000, Some(2), RecordKind::UserMessage, Some("下一问"));
+        hub.on_record(&session, &user, None);
+        assert!(hub.snapshot(&session).active_answer.is_none());
+    }
+
+    #[test]
+    fn a_replaced_body_updates_a_history_answer_the_machine_has_not_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NarrativeStore::new());
+        store.bind(dir.path().join("narratives"));
+        let hub = NarrativeHub::new(store);
+        let session = key();
+        let full = full_reply();
+        hub.store
+            .save_snapshot(&session, &corrupted_snapshot("截至 **22:53"))
+            .unwrap();
+        let mut events = hub.subscribe();
+        let replacement = record(
+            453,
+            45_300,
+            Some(45),
+            RecordKind::AssistantMessage,
+            Some(&full),
+        );
+        hub.on_replaced_record(&session, &replacement);
+        let event = events.try_recv().expect("the replacement is broadcast");
+        match event {
+            NarrativeEvent::Answer(answer) => {
+                assert_eq!(answer.delta, full);
+                assert!(answer.full);
+                assert!(answer.final_);
+                assert_eq!(answer.segment_id, "turn-45-seg-0");
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+        let stored = hub.store.load_snapshot(&session).unwrap();
+        assert_eq!(stored.active_answer.unwrap().text, full);
+        assert_eq!(stored.revision, 13);
     }
 }
