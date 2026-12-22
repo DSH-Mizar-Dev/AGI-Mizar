@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use agi_engine::{
-    Answer, Engine, EngineError, EngineEvent, GoalPlan, PromptAcceptance, PromptMode,
-    PromptTurnConfig, PromptTurnObservation, PromptTurnReceipt,
+    Answer, BackgroundTask, Engine, EngineError, EngineEvent, GoalPlan, PromptAcceptance,
+    PromptMode, PromptTurnConfig, PromptTurnObservation, PromptTurnReceipt,
 };
 use agi_protocol::domain::{
     ActivityEntry, ActivityKind, Balance, ContextPressure, DeliveredFile, Interaction,
@@ -42,7 +42,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::projection::{self, Projected};
+use crate::projection::{self, ObservedSelection, Projected};
 
 /// How long a unary call may take before it is failed.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -185,6 +185,17 @@ struct Inner {
     streams: HashMap<String, mpsc::Sender<Value>>,
     sessions: HashMap<String, Session>,
     records: HashMap<String, VecDeque<Record>>,
+    /// Background jobs seen on the live feed, keyed by session id then job id.
+    ///
+    /// `job/registered` and `job/settled` are not conversation rows, so the
+    /// projection drops them. The phone still asks for the list, and a page
+    /// read can fail after the feed already delivered the change.
+    jobs: HashMap<String, HashMap<String, BackgroundTask>>,
+    /// The last model selection observed for a session, with the log seq.
+    ///
+    /// The first selection is the session's default and must not become a
+    /// divider. Later selections are compared with this.
+    model_selection: HashMap<String, ObservedSelection>,
     interactions: HashMap<String, Interaction>,
     /// A one-line description of the attached plugin.
     detail: Option<String>,
@@ -200,12 +211,26 @@ impl Inner {
             streams: HashMap::new(),
             sessions: HashMap::new(),
             records: HashMap::new(),
+            jobs: HashMap::new(),
+            model_selection: HashMap::new(),
             interactions: HashMap::new(),
             detail: None,
             plugin_version: None,
             endpoints: 0,
         }
     }
+}
+
+/// Drop everything this engine remembers about one session.
+///
+/// The list refresh and archive both end here. Leaving the job cache or the
+/// last model selection behind would let a recycled id inherit the previous
+/// conversation's running task or skip its first model divider.
+fn forget_session(inner: &mut Inner, id: &str) {
+    inner.sessions.remove(id);
+    inner.records.remove(id);
+    inner.jobs.remove(id);
+    inner.model_selection.remove(id);
 }
 
 /// The DSH engine.
@@ -702,10 +727,39 @@ impl DshEngine {
             return;
         }
 
-        let Some(projected) = projection::project(&event.payload) else {
+        // Jobs and model switches are not rows `project` keeps. Capturing them
+        // here is what makes a settlement that arrives between page reads show
+        // up, and what keeps the first model selection from drawing a divider.
+        self.note_jobs(&session_id, &event.payload);
+        let model_notices = self.note_model_selection(&session_id, &event.payload);
+        if let Some(projected) = projection::project(&event.payload) {
+            self.apply(&session_id, projected);
+        }
+        for notice in model_notices {
+            self.apply(&session_id, notice);
+        }
+    }
+
+    /// Fold one live `job/registered` or `job/settled` into the session cache.
+    fn note_jobs(&self, session_id: &str, payload: &Value) {
+        let Some(task) = crate::jobs::task_from_payload(payload) else {
             return;
         };
-        self.apply(&session_id, projected);
+        let mut inner = self.inner();
+        let bucket = inner.jobs.entry(session_id.to_string()).or_default();
+        crate::jobs::upsert(bucket, task);
+    }
+
+    /// Remember a `model/selection` and return the divider it earns, if any.
+    fn note_model_selection(&self, session_id: &str, payload: &Value) -> Vec<Projected> {
+        let mut inner = self.inner();
+        let previous = inner.model_selection.get(session_id).cloned();
+        let (notices, next) =
+            projection::model_switches_in_page(std::slice::from_ref(payload), previous);
+        if let Some(next) = next {
+            inner.model_selection.insert(session_id.to_string(), next);
+        }
+        notices
     }
 
     /// A projection unit changed: title, model, permissions, running flag.
@@ -1000,8 +1054,7 @@ impl DshEngine {
             let known: Vec<String> = inner.sessions.keys().cloned().collect();
             for id in known {
                 if !parsed.iter().any(|session| session.key.id == id) {
-                    inner.sessions.remove(&id);
-                    inner.records.remove(&id);
+                    forget_session(&mut inner, &id);
                     removed.push(SessionKey::new(EngineId::Dsh, id));
                 }
             }
@@ -1097,11 +1150,25 @@ impl DshEngine {
     ) -> Result<Vec<Record>, EngineError> {
         let raw = self.raw_page(session, limit, before).await?;
 
-        let records: Vec<Record> = raw
+        let mut records: Vec<Record> = raw
             .iter()
             .filter_map(projection::project)
             .filter_map(|projected| projected.record())
             .collect();
+        let switches = {
+            let mut inner = self.inner();
+            let previous = inner.model_selection.get(&session.id).cloned();
+            let (notices, next) = projection::model_switches_in_page(&raw, previous);
+            if let Some(next) = next {
+                inner.model_selection.insert(session.id.clone(), next);
+            }
+            notices
+        };
+        for notice in switches {
+            if let Some(record) = notice.record() {
+                records.push(record);
+            }
+        }
 
         // A page read is the best cache seed there is: it is the same records the
         // firehose would have produced, for a session we may have joined late.
@@ -1774,7 +1841,55 @@ fn parse_session(value: &Value) -> Result<Session, &'static str> {
     })
 }
 
-/// Epoch milliseconds, without pulling in a date library for one call.
+impl DshEngine {
+    /// Merge one folded page into the live cache and return the sorted list.
+    ///
+    /// The cache is read and written under one lock, so a settlement that
+    /// arrives while the page is in flight is still in the map when we merge.
+    fn store_jobs(&self, session: &SessionKey, folded: Vec<BackgroundTask>) -> Vec<BackgroundTask> {
+        let mut inner = self.inner();
+        let cached = inner
+            .jobs
+            .get(&session.id)
+            .map(|jobs| jobs.values().cloned().collect())
+            .unwrap_or_default();
+        let merged = crate::jobs::merge(folded, cached);
+        let stored = merged
+            .iter()
+            .cloned()
+            .map(|task| (task.id.clone(), task))
+            .collect();
+        inner.jobs.insert(session.id.clone(), stored);
+        merged
+    }
+
+    /// The cached list when the page cannot be read and this session is real.
+    ///
+    /// Same degrade as [`DshEngine::goal_plan`]: a session this engine lists, or
+    /// one whose feed already delivered a job, answers the cache. A session it
+    /// has never seen answers the error the page would have.
+    fn cached_jobs_or(
+        &self,
+        session: &SessionKey,
+        error: EngineError,
+    ) -> Result<Vec<BackgroundTask>, EngineError> {
+        let inner = self.inner();
+        let known = inner.sessions.contains_key(session.raw());
+        let cached = inner
+            .jobs
+            .get(&session.id)
+            .map(|jobs| jobs.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if known || !cached.is_empty() {
+            if !known {
+                tracing::debug!("dsh: background tasks for {session} came from the feed — {error}");
+            }
+            Ok(crate::jobs::sort_tasks(cached))
+        } else {
+            Err(error)
+        }
+    }
+}
 
 #[async_trait]
 impl Engine for DshEngine {
@@ -2369,6 +2484,28 @@ impl Engine for DshEngine {
         Ok(crate::usage::from_projections(&values))
     }
 
+    async fn background_tasks(
+        &self,
+        session: &SessionKey,
+    ) -> Result<Vec<BackgroundTask>, EngineError> {
+        if session.engine != EngineId::Dsh {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        if self.connected() {
+            match self.raw_page(session, 500, None).await {
+                Ok(page) => Ok(self.store_jobs(session, crate::jobs::fold_raw_events(&page))),
+                Err(error) => self.cached_jobs_or(session, error),
+            }
+        } else {
+            self.cached_jobs_or(
+                session,
+                EngineError::NotConnected {
+                    engine: EngineId::Dsh,
+                },
+            )
+        }
+    }
+
     async fn goal_plan(&self, session: &SessionKey) -> Result<GoalPlan, EngineError> {
         if session.engine != EngineId::Dsh {
             return Err(EngineError::UnknownSession(session.clone()));
@@ -2672,8 +2809,7 @@ impl Engine for DshEngine {
         .await?;
         {
             let mut inner = self.inner();
-            inner.sessions.remove(&session.id);
-            inner.records.remove(&session.id);
+            forget_session(&mut inner, &session.id);
         }
         self.emit(EngineEvent::SessionRemoved(session.clone()));
         Ok(())
@@ -3107,5 +3243,174 @@ mod cache_record_tests {
             bucket.back().map(|record| record.seq),
             Some(MAX_CACHED_RECORDS as i64 + 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod session_feed_tests {
+    use super::{forget_session, DshEngine};
+    use agi_engine::{BackgroundTaskStatus, Engine, EngineError};
+    use agi_protocol::domain::RecordKind;
+    use agi_protocol::engine::EngineId;
+    use agi_protocol::link::EventFrame;
+    use agi_protocol::SessionKey;
+    use serde_json::{json, Value};
+
+    fn event(session: &str, seq: i64, kind: &str, data: Value) -> EventFrame {
+        EventFrame {
+            seq,
+            at: "2026-12-22T00:00:00Z".to_string(),
+            session_id: Some(session.to_string()),
+            name: "session/event".to_string(),
+            payload: json!({
+                "header": { "origin": "session" },
+                "event": { "type": kind, "seq": seq, "time": seq * 1_000, "data": data }
+            }),
+        }
+    }
+
+    fn notice_text(engine: &DshEngine, session: &str) -> Vec<String> {
+        engine
+            .inner()
+            .records
+            .get(session)
+            .map(|records| {
+                records
+                    .iter()
+                    .filter(|record| record.kind == RecordKind::Notice)
+                    .filter_map(|record| record.text.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn the_live_feed_tracks_jobs_and_falls_back_when_disconnected() {
+        let engine = DshEngine::new("tok");
+        let session = SessionKey::new(EngineId::Dsh, "s1");
+        engine.on_event(event(
+            "s1",
+            1,
+            "job/registered",
+            json!({"jobId": "run", "kind": "bash", "label": "new", "startedAt": 300}),
+        ));
+        engine.on_event(event(
+            "s1",
+            2,
+            "job/registered",
+            json!({"jobId": "old", "kind": "bash", "label": "old", "startedAt": 100}),
+        ));
+        engine.on_event(event(
+            "s1",
+            3,
+            "job/settled",
+            json!({
+                "jobId": "old", "kind": "replaced", "label": "replaced",
+                "startedAt": 9, "finishedAt": 400, "status": "completed", "exitCode": 0
+            }),
+        ));
+
+        let tasks = engine.background_tasks(&session).await.unwrap();
+        assert_eq!(tasks[0].id, "run");
+        assert_eq!(tasks[0].status, BackgroundTaskStatus::Running);
+        assert_eq!(tasks[1].id, "old");
+        assert_eq!(tasks[1].status, BackgroundTaskStatus::Completed);
+        assert_eq!(tasks[1].label, "old");
+        assert_eq!(tasks[1].kind, "bash");
+        assert_eq!(tasks[1].started_at, 100);
+        assert_eq!(tasks[1].exit_code, Some(0));
+
+        let missing = engine
+            .background_tasks(&SessionKey::new(EngineId::Dsh, "missing"))
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, EngineError::NotConnected { .. }));
+        let other = engine
+            .background_tasks(&SessionKey::new(EngineId::Claude, "s1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(other, EngineError::UnknownSession(_)));
+    }
+
+    #[tokio::test]
+    async fn a_known_session_with_no_jobs_answers_an_empty_list_while_disconnected() {
+        let engine = DshEngine::new("tok");
+        engine.on_event(event(
+            "s1",
+            1,
+            "user/message",
+            json!({"turn": 1, "content": [{"type": "text", "text": "hi"}]}),
+        ));
+        let tasks = engine
+            .background_tasks(&SessionKey::new(EngineId::Dsh, "s1"))
+            .await
+            .unwrap();
+        assert!(tasks.is_empty());
+    }
+
+    #[test]
+    fn model_switches_and_compaction_land_on_the_live_feed() {
+        let engine = DshEngine::new("tok");
+        let selections = [
+            (1, "alpha", Some("low")),
+            (2, "beta", Some("low")),
+            (3, "beta", Some("high")),
+            (4, "gamma", None),
+            (5, "gamma", None),
+        ];
+        for (seq, model, effort) in selections {
+            let mut data = json!({"provider": "deepseek", "model": model, "turn": 1});
+            if let Some(effort) = effort {
+                data["reasoningEffort"] = json!(effort);
+            }
+            engine.on_event(event("s1", seq, "model/selection", data));
+        }
+        engine.on_event(event("s1", 6, "compaction/start", json!({"turn": 1})));
+        engine.on_event(event("s1", 7, "compaction/end", json!({})));
+        engine.on_event(event(
+            "s1",
+            8,
+            "compaction/end",
+            json!({"error": "context grew"}),
+        ));
+
+        assert_eq!(
+            notice_text(&engine, "s1"),
+            [
+                "mizar:model:beta".to_string(),
+                "mizar:effort:high".to_string(),
+                "mizar:model-effort:gamma|none".to_string(),
+                "mizar:compacting".to_string(),
+                "mizar:compacted".to_string(),
+                "mizar:compaction-cancelled".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_a_session_drops_its_jobs_and_its_model_selection() {
+        let engine = DshEngine::new("tok");
+        engine.on_event(event(
+            "s1",
+            1,
+            "model/selection",
+            json!({"provider": "deepseek", "model": "alpha", "reasoningEffort": "low"}),
+        ));
+        engine.on_event(event(
+            "s1",
+            2,
+            "job/registered",
+            json!({"jobId": "job-1", "kind": "bash", "label": "echo", "startedAt": 10}),
+        ));
+        {
+            let mut inner = engine.inner();
+            assert!(inner.model_selection.contains_key("s1"));
+            assert!(inner.jobs.contains_key("s1"));
+            forget_session(&mut inner, "s1");
+            assert!(!inner.model_selection.contains_key("s1"));
+            assert!(!inner.jobs.contains_key("s1"));
+            assert!(!inner.sessions.contains_key("s1"));
+            assert!(!inner.records.contains_key("s1"));
+        }
     }
 }

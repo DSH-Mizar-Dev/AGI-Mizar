@@ -32,6 +32,41 @@ pub mod usage;
 pub use goal_plan::{Goal, GoalPlan, Plan, PlanStep};
 pub use usage::UsageDays;
 
+/// Whether a background job is still running or how it stopped.
+///
+/// The spellings are the ones DSH writes on `job/settled` (`completed`,
+/// `killed`, `failed`) plus `running` for a job that has been registered and
+/// not yet settled. A client that meets a status this build has not named
+/// should treat it as failed rather than leave the row spinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Killed,
+}
+
+/// One background job a session has registered.
+///
+/// DSH records these beside the conversation, not as rows in it. The phone
+/// asks for the list on its own, so the shape is the whole answer for one job:
+/// identity, the human label, and how the job ended when it has.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub status: BackgroundTaskStatus,
+    /// Epoch milliseconds.
+    pub started_at: i64,
+    /// Epoch milliseconds, once the job has settled.
+    pub finished_at: Option<i64>,
+    pub detail: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
 /// Something that happened in an engine.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
@@ -476,6 +511,19 @@ pub trait Engine: Send + Sync {
     /// these projections today.
     async fn goal_plan(&self, _session: &SessionKey) -> Result<GoalPlan, EngineError> {
         Ok(GoalPlan::default())
+    }
+
+    /// Background jobs this session has registered, running ones first.
+    ///
+    /// The default is an empty list rather than an error, for the same reason
+    /// [`Engine::goal_plan`] is: an adapter with no job log still lets the
+    /// phone draw the rest of the session page. DSH is the only product that
+    /// records these jobs today.
+    async fn background_tasks(
+        &self,
+        _session: &SessionKey,
+    ) -> Result<Vec<BackgroundTask>, EngineError> {
+        Ok(Vec::new())
     }
 
     /// Files the model said it produced.

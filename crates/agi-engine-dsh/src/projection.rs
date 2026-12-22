@@ -240,12 +240,38 @@ pub fn project(payload: &Value) -> Option<Projected> {
             }),
             ..base
         }),
+        // The phone's divider line is one of four tokens. Compaction in progress
+        // and compaction finished are events of their own; a model or effort
+        // change is decided by the engine, which has to remember the previous
+        // selection. The command line below stays, because a host that only
+        // records `command/done` still needs the divider the phone already draws.
+        "compaction/start" => Some(Projected {
+            kind: RecordKind::Notice,
+            text: Some("mizar:compacting".to_string()),
+            ..base
+        }),
+        "compaction/end" => {
+            let cancelled = data
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            Some(Projected {
+                kind: RecordKind::Notice,
+                text: Some(
+                    if cancelled {
+                        "mizar:compaction-cancelled"
+                    } else {
+                        "mizar:compacted"
+                    }
+                    .to_string(),
+                ),
+                ..base
+            })
+        }
         // Context compaction is a divider in the transcript, not bookkeeping:
         // DSH records the completed command with the count it removed. The
         // phone used to drop this record entirely, so its history had no line
         // where the context was compacted even though the desktop had one.
-        // `compaction/end` has no count; the command's own line is the useful
-        // record and the only one that should become the divider.
         "command/done"
             if text(data, "text").is_some_and(|text| {
                 let text = text.to_ascii_lowercase();
@@ -263,6 +289,158 @@ pub fn project(payload: &Value) -> Option<Projected> {
         // are not conversation.
         _ => None,
     }
+}
+
+/// The model a `model/selection` event named.
+///
+/// `provider` is kept so a caller can see the whole selection. The divider
+/// compares `model` and `reasoning_effort` only: changing provider under the
+/// same model is not a line the phone draws.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSelection {
+    pub provider: Option<String>,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+}
+
+/// The last selection observed for one session, and the log seq it came from.
+///
+/// Seq is what keeps a replayed page from drawing the same switch twice, and
+/// what keeps an older page from walking the remembered selection backwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedSelection {
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+    pub seq: i64,
+}
+
+/// One parsed `model/selection` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedModelSelection {
+    pub seq: i64,
+    pub time: i64,
+    pub turn: Option<u32>,
+    pub step: Option<u32>,
+    pub selection: ModelSelection,
+}
+
+/// Read a `model/selection` event, wrapped or bare.
+///
+/// A selection with no model is not a selection: the default model is whatever
+/// the first real one says, and an empty name cannot be a divider.
+pub(crate) fn parse_model_selection(payload: &Value) -> Option<ParsedModelSelection> {
+    let event = event_of(payload)?;
+    if event.get("type")?.as_str()? != "model/selection" {
+        return None;
+    }
+    let data = event.get("data")?;
+    let model = data
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())?;
+    Some(ParsedModelSelection {
+        seq: integer(event, "seq").unwrap_or(0),
+        time: integer(event, "time").unwrap_or(0),
+        turn: number(data, "turn"),
+        step: number(data, "step"),
+        selection: ModelSelection {
+            provider: data
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .map(str::to_string),
+            model: model.to_string(),
+            reasoning_effort: data
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+                .map(str::to_string),
+        },
+    })
+}
+
+/// The divider for one selection, given the selection that was in force before it.
+///
+/// `None` for the previous selection means this is the first one the session
+/// has shown. That is the default model, not a switch, and it draws no line.
+/// A later selection draws a line only when the model, the effort, or both
+/// actually changed. Clearing the effort is the token `none`.
+pub(crate) fn model_switch_notice(
+    previous: Option<&ObservedSelection>,
+    parsed: &ParsedModelSelection,
+) -> Option<Projected> {
+    let previous = previous?;
+    let model_changed = previous.model != parsed.selection.model;
+    let effort_changed = previous.reasoning_effort != parsed.selection.reasoning_effort;
+    let effort = parsed
+        .selection
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or("none");
+    let text = match (model_changed, effort_changed) {
+        (false, false) => return None,
+        (true, false) => format!("mizar:model:{}", parsed.selection.model),
+        (false, true) => format!("mizar:effort:{effort}"),
+        (true, true) => format!("mizar:model-effort:{}|{effort}", parsed.selection.model),
+    };
+    Some(Projected {
+        seq: parsed.seq,
+        time: parsed.time,
+        kind: RecordKind::Notice,
+        turn: parsed.turn,
+        step: parsed.step,
+        text: Some(text),
+        tool: None,
+        running: None,
+    })
+}
+
+/// Walk one page of raw records and return the switch dividers it contains.
+///
+/// The remembered selection is the baseline only when it is strictly older
+/// than everything in the page. Otherwise the page is replayed from its own
+/// first selection, which is how a history read still draws a switch the live
+/// feed treated as the default because it joined late. The returned selection
+/// is the newest of the remembered one and the page, so an older page cannot
+/// rewind it.
+pub(crate) fn model_switches_in_page(
+    records: &[Value],
+    previous: Option<ObservedSelection>,
+) -> (Vec<Projected>, Option<ObservedSelection>) {
+    let mut found = Vec::new();
+    for record in records {
+        if let Some(parsed) = parse_model_selection(record) {
+            found.push(parsed);
+        }
+    }
+    found.sort_by(|left, right| left.seq.cmp(&right.seq).then(left.time.cmp(&right.time)));
+    let mut cursor = previous
+        .as_ref()
+        .filter(|seen| found.first().is_some_and(|first| seen.seq < first.seq))
+        .cloned();
+    let mut notices = Vec::new();
+    for parsed in &found {
+        if cursor.as_ref().is_some_and(|seen| parsed.seq <= seen.seq) {
+            continue;
+        }
+        if let Some(notice) = model_switch_notice(cursor.as_ref(), parsed) {
+            notices.push(notice);
+        }
+        cursor = Some(ObservedSelection {
+            model: parsed.selection.model.clone(),
+            reasoning_effort: parsed.selection.reasoning_effort.clone(),
+            seq: parsed.seq,
+        });
+    }
+    let stored = match (&previous, &cursor) {
+        (Some(seen), Some(cursor)) if seen.seq > cursor.seq => Some(seen.clone()),
+        (_, Some(cursor)) => Some(cursor.clone()),
+        _ => previous,
+    };
+    (notices, stored)
 }
 
 /// The four buckets DSH reports for one session's usage.
@@ -576,5 +754,129 @@ mod tests {
         let parts = token_parts(&json!({"uncachedInputTokens": 10, "outputTokens": 2})).unwrap();
         assert_eq!(parts.billed_input(), 10);
         assert_eq!(parts.cache_read, 0);
+    }
+
+    #[test]
+    fn compaction_start_and_end_use_the_divider_tokens() {
+        let start = project(&payload(json!({
+            "type": "compaction/start", "seq": 4, "time": 40, "data": { "turn": 2 }
+        })))
+        .unwrap();
+        assert_eq!(start.kind, RecordKind::Notice);
+        assert_eq!(start.text.as_deref(), Some("mizar:compacting"));
+        assert_eq!(start.turn, Some(2));
+
+        let done = project(&payload(json!({
+            "type": "compaction/end", "seq": 5, "time": 50, "data": {}
+        })))
+        .unwrap();
+        assert_eq!(done.text.as_deref(), Some("mizar:compacted"));
+
+        let blank = project(&payload(json!({
+            "type": "compaction/end", "seq": 6, "time": 60, "data": { "error": "  " }
+        })))
+        .unwrap();
+        assert_eq!(blank.text.as_deref(), Some("mizar:compacted"));
+
+        let failed = project(&payload(json!({
+            "type": "compaction/end", "seq": 7, "time": 70,
+            "data": { "error": "context grew" }
+        })))
+        .unwrap();
+        assert_eq!(failed.kind, RecordKind::Notice);
+        assert_eq!(failed.text.as_deref(), Some("mizar:compaction-cancelled"));
+
+        // A non-string error is not the string the phone keys on.
+        let object = project(&payload(json!({
+            "type": "compaction/end", "seq": 8, "time": 80,
+            "data": { "error": { "message": "nope" } }
+        })))
+        .unwrap();
+        assert_eq!(object.text.as_deref(), Some("mizar:compacted"));
+    }
+
+    #[test]
+    fn job_and_model_selection_events_are_not_rows_by_themselves() {
+        assert!(project(&payload(json!({
+            "type": "job/registered", "seq": 1, "time": 1,
+            "data": { "jobId": "j", "kind": "bash", "label": "x", "startedAt": 1 }
+        })))
+        .is_none());
+        assert!(project(&payload(json!({
+            "type": "model/selection", "seq": 2, "time": 2,
+            "data": { "provider": "p", "model": "alpha", "reasoningEffort": "low" }
+        })))
+        .is_none());
+    }
+
+    fn selection(seq: i64, provider: &str, model: &str, effort: Option<&str>) -> Value {
+        let mut data = json!({ "provider": provider, "model": model, "turn": 3 });
+        if let Some(effort) = effort {
+            data["reasoningEffort"] = json!(effort);
+        }
+        json!({
+            "type": "model/selection", "seq": seq, "time": seq * 10, "data": data
+        })
+    }
+
+    #[test]
+    fn the_first_model_selection_is_silent_and_only_a_real_change_draws_a_line() {
+        let page = vec![
+            selection(1, "deepseek", "alpha", Some("low")),
+            selection(2, "other", "alpha", Some("low")),
+            selection(3, "other", "beta", Some("low")),
+            selection(4, "other", "beta", Some("high")),
+            selection(5, "other", "gamma", None),
+            selection(6, "other", "gamma", None),
+        ];
+        let (notices, stored) = model_switches_in_page(&page, None);
+        let text: Vec<_> = notices
+            .iter()
+            .map(|notice| notice.text.clone().unwrap())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "mizar:model:beta".to_string(),
+                "mizar:effort:high".to_string(),
+                "mizar:model-effort:gamma|none".to_string(),
+            ]
+        );
+        assert_eq!(notices[0].turn, Some(3));
+        let stored = stored.expect("the page names a model");
+        assert_eq!(stored.model, "gamma");
+        assert_eq!(stored.reasoning_effort, None);
+        assert_eq!(stored.seq, 6);
+
+        let parsed = parse_model_selection(&page[0]).unwrap();
+        assert_eq!(parsed.selection.provider.as_deref(), Some("deepseek"));
+        assert_eq!(parsed.selection.model, "alpha");
+        assert_eq!(parsed.selection.reasoning_effort.as_deref(), Some("low"));
+
+        // The live feed sees one event at a time. Replaying the selection that
+        // is already remembered, or an older one, must not draw another line
+        // and must not rewind the remembered model.
+        let (same, kept) =
+            model_switches_in_page(std::slice::from_ref(&page[5]), Some(stored.clone()));
+        assert!(same.is_empty());
+        assert_eq!(kept.as_ref().map(|seen| seen.seq), Some(6));
+        let (older, kept) = model_switches_in_page(std::slice::from_ref(&page[2]), Some(stored));
+        assert!(older.is_empty());
+        assert_eq!(kept.unwrap().model, "gamma");
+    }
+
+    #[test]
+    fn an_older_page_does_not_rewind_a_newer_selection() {
+        let remembered = ObservedSelection {
+            model: "beta".to_string(),
+            reasoning_effort: Some("high".to_string()),
+            seq: 10,
+        };
+        let (notices, stored) = model_switches_in_page(
+            &[selection(4, "deepseek", "alpha", Some("low"))],
+            Some(remembered.clone()),
+        );
+        assert!(notices.is_empty());
+        assert_eq!(stored, Some(remembered));
     }
 }

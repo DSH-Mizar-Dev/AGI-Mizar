@@ -11,6 +11,8 @@
 //!   usage frame out.
 //! - [`history`] is pure too: a session's records in, the days the desktop's home
 //!   page charts out.
+//! - [`jobs`] is pure too: `job/registered` and `job/settled` in, the phone's
+//!   background-task list out.
 //!
 //! The transport is deliberately absent. The HTTP server owns the socket and
 //! hands [`engine::DshEngine::serve`] two channels of text frames.
@@ -19,6 +21,7 @@ pub mod catalog;
 pub mod engine;
 pub mod goal_plan;
 pub mod history;
+pub mod jobs;
 pub mod projection;
 pub mod usage;
 

@@ -2661,6 +2661,41 @@ impl MizarServer {
                 }
             }
 
+            // The phone's background-task list. Same scope rules as the goal
+            // card: a missing id, a session this connection cannot see, and an
+            // engine this host does not run are the same three failures, and an
+            // engine with no job log answers an empty `tasks` array.
+            "session.backgroundTasks" => {
+                let Some(key) = self.scoped_session_of(device, scope, frame) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::MalformedFrame,
+                        "session.backgroundTasks needs a sessionId",
+                    );
+                };
+                let Some(engine) = self.core.engine(key.engine) else {
+                    return ServerFrame::error(
+                        Some(id),
+                        ErrorCode::RemoteError,
+                        format!("no engine for {}", key.engine),
+                    );
+                };
+                match engine.background_tasks(&key).await {
+                    Ok(tasks) => ServerFrame::ok(
+                        id,
+                        json!({
+                            "sessionId": key.to_string(),
+                            "tasks": tasks,
+                        }),
+                    ),
+                    Err(error) => ServerFrame::error(
+                        Some(id),
+                        ErrorCode::from_engine(error.code()),
+                        error.to_string(),
+                    ),
+                }
+            }
+
             // The composer's Git pill: how much is uncommitted in the directory
             // this session works in. Read-only and additive; a session whose
             // directory holds no repository answers `null`, while a Git that ran
@@ -8842,6 +8877,31 @@ mod tests {
                 .push(Session::bare(key.clone(), 1));
             Ok(key)
         }
+
+        async fn background_tasks(
+            &self,
+            session: &SessionKey,
+        ) -> Result<Vec<agi_engine::BackgroundTask>, agi_engine::EngineError> {
+            let known = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|item| item.key == *session);
+            if !known {
+                return Err(agi_engine::EngineError::UnknownSession(session.clone()));
+            }
+            Ok(vec![agi_engine::BackgroundTask {
+                id: "job-1".to_string(),
+                kind: "bash".to_string(),
+                label: "npm test".to_string(),
+                status: agi_engine::BackgroundTaskStatus::Running,
+                started_at: 1_700_000_000_000,
+                finished_at: None,
+                detail: None,
+                exit_code: None,
+            }])
+        }
     }
 
     fn sample_record(seq: i64, kind: RecordKind, text: &str) -> agi_protocol::Record {
@@ -9356,5 +9416,145 @@ mod tests {
             matches!(missing_messages, ServerFrame::Error { .. }),
             "a random id is still an error, got {missing_messages:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_background_tasks_returns_the_job_list_and_refuses_a_bad_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Scripted::new();
+        let core = Core::new(vec![Arc::clone(&engine) as Arc<dyn Engine>]);
+        core.start().await;
+        let store = DeviceStore::open(dir.path().join("devices.json"), "Studio").unwrap();
+        let phone = store.issue("Phone", Some("iPhone".into())).unwrap().device;
+        let peer = store
+            .issue("Peer", Some("peer:acct:dev:dsh".into()))
+            .unwrap()
+            .device;
+        let server = MizarServer::new(Arc::clone(&core), store, "/tmp/work");
+
+        let missing_id = server
+            .call(
+                &phone,
+                Some(EngineId::Dsh),
+                &ClientFrame::method("bad", "session.backgroundTasks", json!({})),
+            )
+            .await;
+        match missing_id {
+            ServerFrame::Error { code, message, .. } => {
+                assert_eq!(code, "MALFORMED_FRAME");
+                assert!(message.contains("sessionId"), "{message}");
+            }
+            other => panic!("a frame with no session id should fail, got {other:?}"),
+        }
+
+        let created = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "c",
+                        "session.create",
+                        json!({ "provenance": provenance("phone-1") }),
+                    ),
+                )
+                .await,
+        );
+        let session_id = created["sessionId"].as_str().unwrap();
+
+        let listed = ok_result(
+            server
+                .call(
+                    &phone,
+                    Some(EngineId::Dsh),
+                    &ClientFrame::method(
+                        "jobs",
+                        "session.backgroundTasks",
+                        json!({ "sessionId": session_id }),
+                    ),
+                )
+                .await,
+        );
+        assert_eq!(listed["sessionId"], session_id);
+        let tasks = listed["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["id"], "job-1");
+        assert_eq!(tasks[0]["kind"], "bash");
+        assert_eq!(tasks[0]["label"], "npm test");
+        assert_eq!(tasks[0]["status"], "running");
+        assert_eq!(tasks[0]["startedAt"], 1_700_000_000_000i64);
+        assert!(tasks[0]["finishedAt"].is_null());
+        assert!(tasks[0]["detail"].is_null());
+        assert!(tasks[0]["exitCode"].is_null());
+
+        let unknown = server
+            .call(
+                &phone,
+                Some(EngineId::Dsh),
+                &ClientFrame::method(
+                    "gone",
+                    "session.backgroundTasks",
+                    json!({ "sessionId": "dsh:missing" }),
+                ),
+            )
+            .await;
+        match unknown {
+            ServerFrame::Error { code, message, .. } => {
+                assert_eq!(code, "REMOTE_ERROR");
+                assert!(message.contains("unknown session"), "{message}");
+            }
+            other => panic!("an unknown session should fail, got {other:?}"),
+        }
+
+        let foreign = server
+            .call(
+                &peer,
+                Some(EngineId::Dsh),
+                &ClientFrame::method(
+                    "peer",
+                    "session.backgroundTasks",
+                    json!({ "sessionId": session_id }),
+                ),
+            )
+            .await;
+        match foreign {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "MALFORMED_FRAME"),
+            other => panic!("a peer that does not own the session should fail, got {other:?}"),
+        }
+
+        let wrong_scope = server
+            .call(
+                &phone,
+                Some(EngineId::Claude),
+                &ClientFrame::method(
+                    "scope",
+                    "session.backgroundTasks",
+                    json!({ "sessionId": session_id }),
+                ),
+            )
+            .await;
+        match wrong_scope {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "MALFORMED_FRAME"),
+            other => panic!("a Claude-scoped connection should not read DSH, got {other:?}"),
+        }
+
+        let no_engine = server
+            .call(
+                &phone,
+                None,
+                &ClientFrame::method(
+                    "engine",
+                    "session.backgroundTasks",
+                    json!({ "sessionId": "claude:abc" }),
+                ),
+            )
+            .await;
+        match no_engine {
+            ServerFrame::Error { code, message, .. } => {
+                assert_eq!(code, "REMOTE_ERROR");
+                assert!(message.contains("no engine"), "{message}");
+            }
+            other => panic!("a missing engine should fail, got {other:?}"),
+        }
     }
 }

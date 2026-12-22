@@ -1541,3 +1541,173 @@ async fn model_catalog_paths_use_the_current_models_catalog_endpoint() {
     assert_eq!(models[0].reasoning, vec!["low", "high"]);
     h.handle.abort();
 }
+
+fn selection(seq: i64, model: &str, effort: &str) -> Value {
+    json!({
+        "type": "model/selection",
+        "seq": seq,
+        "time": seq * 10,
+        "data": { "provider": "deepseek", "model": model, "reasoningEffort": effort, "turn": 1 }
+    })
+}
+
+async fn answer_follow_and_page(h: &mut Harness, records: Value) {
+    let follow = h.next_invoke("session/follow").await;
+    let follow_id = follow["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "stream.item", "id": follow_id,
+        "value": { "type": "baseline", "cursor": 80 }
+    }))
+    .await;
+    h.send(json!({ "v": 1, "type": "stream.end", "id": follow_id, "reason": "done" }))
+        .await;
+    let page = h.next_invoke("session/page").await;
+    assert_eq!(page["args"]["request"]["throughSeq"], 80);
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": { "records": records }
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_history_page_projects_compaction_and_model_switches() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move {
+        engine
+            .records(&SessionKey::new(EngineId::Dsh, "s1"), 50, None)
+            .await
+    });
+    answer_follow_and_page(
+        &mut h,
+        json!([
+            selection(6, "gamma", "max"),
+            selection(1, "alpha", "low"),
+            {
+                "type": "user/message", "seq": 2, "time": 20,
+                "data": { "turn": 1, "content": [{ "type": "text", "text": "hello" }] }
+            },
+            selection(3, "beta", "low"),
+            selection(4, "beta", "high"),
+            selection(5, "gamma", "max"),
+            { "type": "compaction/start", "seq": 7, "time": 70, "data": { "turn": 1 } },
+            { "type": "compaction/end", "seq": 8, "time": 80, "data": {} },
+            {
+                "type": "compaction/end", "seq": 9, "time": 90,
+                "data": { "error": "context grew" }
+            },
+            {
+                "type": "command/done", "seq": 10, "time": 100,
+                "data": { "kind": "success", "text": "Compacted 3 history items (~10 tokens)." }
+            }
+        ]),
+    )
+    .await;
+
+    let records = reading.await.unwrap().unwrap();
+    let text: Vec<_> = records
+        .iter()
+        .map(|record| record.text.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        text,
+        [
+            "hello",
+            "mizar:model:beta",
+            "mizar:effort:high",
+            "mizar:model-effort:gamma|max",
+            "mizar:compacting",
+            "mizar:compacted",
+            "mizar:compaction-cancelled",
+            "Compacted 3 history items (~10 tokens).",
+        ]
+    );
+    assert!(records
+        .iter()
+        .all(|record| record.kind == RecordKind::UserMessage || record.kind == RecordKind::Notice));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn background_tasks_fold_one_raw_page() {
+    let mut h = start();
+    h.hello().await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let reading = tokio::spawn(async move {
+        engine
+            .background_tasks(&SessionKey::new(EngineId::Dsh, "s1"))
+            .await
+    });
+    let follow = h.next_invoke("session/follow").await;
+    let follow_id = follow["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "stream.item", "id": follow_id,
+        "value": { "type": "baseline", "cursor": 12 }
+    }))
+    .await;
+    h.send(json!({ "v": 1, "type": "stream.end", "id": follow_id, "reason": "done" }))
+        .await;
+    let page = h.next_invoke("session/page").await;
+    assert_eq!(page["args"]["request"]["maxMessages"], 500);
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": { "records": [
+            {
+                "type": "job/settled", "seq": 2, "time": 2,
+                "data": {
+                    "jobId": "job-1", "kind": "other", "label": "from-settled",
+                    "startedAt": 9, "finishedAt": 2_000, "status": "completed", "exitCode": 0
+                }
+            },
+            {
+                "type": "job/registered", "seq": 1, "time": 1,
+                "data": {
+                    "jobId": "job-1", "kind": "bash", "label": "from-registered", "startedAt": 1_000
+                }
+            },
+            {
+                "type": "job/settled", "seq": 3, "time": 3,
+                "data": {
+                    "jobId": "job-2", "kind": "bash", "label": "orphan",
+                    "startedAt": 50, "finishedAt": 80, "status": "killed"
+                }
+            },
+            {
+                "type": "job/registered", "seq": 4, "time": 4,
+                "data": {
+                    "jobId": "job-3", "kind": "bash", "label": "still going", "startedAt": 9_000
+                }
+            }
+        ] }
+    }))
+    .await;
+
+    let tasks = reading.await.unwrap().unwrap();
+    let ids: Vec<_> = tasks.iter().map(|task| task.id.as_str()).collect();
+    assert_eq!(ids, ["job-3", "job-1", "job-2"]);
+    assert_eq!(tasks[0].status, agi_engine::BackgroundTaskStatus::Running);
+    assert_eq!(tasks[1].status, agi_engine::BackgroundTaskStatus::Completed);
+    assert_eq!(tasks[1].label, "from-registered");
+    assert_eq!(tasks[1].kind, "bash");
+    assert_eq!(tasks[1].started_at, 1_000);
+    assert_eq!(tasks[1].exit_code, Some(0));
+    assert_eq!(tasks[2].status, agi_engine::BackgroundTaskStatus::Killed);
+    assert_eq!(tasks[2].label, "orphan");
+    h.handle.abort();
+}
