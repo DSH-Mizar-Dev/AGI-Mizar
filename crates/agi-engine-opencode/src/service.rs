@@ -497,13 +497,14 @@ impl Service {
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::Receiver<Value>,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
         let client = self.client.clone();
         let url = format!("{}/api/event", self.base_url);
         let password = self.password.clone();
         let handle = tokio::spawn(async move {
             let response = client
                 .get(&url)
+                .header(reqwest::header::ACCEPT, "text/event-stream")
                 .basic_auth("opencode", Some(password.as_str()))
                 .send()
                 .await;

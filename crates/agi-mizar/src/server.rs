@@ -25,7 +25,7 @@
 mod operation_service;
 mod session_service;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,7 +35,7 @@ use agi_core::Core;
 use agi_engine::{EngineError, PromptMode, PromptTurnObservation, MAX_SLICE_BYTES};
 use agi_engine::{FrozenPromptSettings, PromptEngineTurnReceipt, PromptTurnReceipt};
 use agi_protocol::domain::{
-    AttachmentKind, Balance, InteractionKind, RecordKind, Session, SessionKey, Wallet,
+    AttachmentKind, Balance, InteractionKind, Record, RecordKind, Session, SessionKey, Wallet,
 };
 use agi_protocol::engine::{EngineId, ReadCapabilities, ReadCapability};
 use agi_protocol::settings::SessionSettingsConfiguration;
@@ -6232,6 +6232,15 @@ impl MizarServer {
             .is_some_and(|sessions| sessions.contains(&key.to_string()))
     }
 
+    fn session_is_running(&self, key: &SessionKey) -> bool {
+        self.core
+            .snapshot()
+            .sessions
+            .iter()
+            .find(|session| &session.key == key)
+            .is_some_and(|session| session.running)
+    }
+
     /// The cursor namespace for one authenticated connection.
     ///
     /// A peer's namespace includes its current remote permission set. Revoking
@@ -7528,57 +7537,103 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
         let forward_server = Arc::clone(&server);
         let forward_device = device.clone();
         tokio::spawn(async move {
+            let mut wakes = WakeCoalescer::default();
             loop {
-                match events.recv().await {
-                    Ok(event) => {
-                        // The session list is a live surface too. Without this
-                        // a session started on the desktop only reached the
-                        // phone on the next manual refresh: the phone's poll is
-                        // about a running turn, and a new row is not one.
-                        let changed = match &event {
-                            agi_protocol::api::ApiEvent::SessionUpdated { session } => {
-                                let key = &session.key;
-                                (MizarServer::in_scope(scope, key)
-                                    && forward_server.peer_owns(&forward_device, key))
-                                .then_some((key, Some(session.running)))
+                let due = wakes.next_due();
+                tokio::select! {
+                    event = events.recv() => {
+                        match event {
+                            Ok(event) => {
+                                // The session list is a live surface too. Without this
+                                // a session started on the desktop only reached the
+                                // phone on the next manual refresh: the phone's poll is
+                                // about a running turn, and a new row is not one.
+                                let changed = match &event {
+                                    agi_protocol::api::ApiEvent::SessionUpdated { session } => {
+                                        let key = &session.key;
+                                        (MizarServer::in_scope(scope, key)
+                                            && forward_server.peer_owns(&forward_device, key))
+                                        .then_some((key.clone(), Some(session.running)))
+                                    }
+                                    agi_protocol::api::ApiEvent::SessionRemoved { session } => {
+                                        (MizarServer::in_scope(scope, session)
+                                            && forward_server.peer_owns(&forward_device, session))
+                                        .then_some((session.clone(), None))
+                                    }
+                                    agi_protocol::api::ApiEvent::RecordAppended { session, record } => {
+                                        session_wake_from_record(
+                                            scope,
+                                            forward_server.peer_owns(&forward_device, session),
+                                            session,
+                                            record,
+                                            forward_server.session_is_running(session),
+                                        )
+                                        .map(|wake| (session.clone(), Some(wake.running)))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((key, running)) = changed {
+                                    match running {
+                                        Some(running) => {
+                                            let immediate = match &event {
+                                                agi_protocol::api::ApiEvent::RecordAppended { record, .. } => {
+                                                    record_wakes_immediately(record.kind)
+                                                }
+                                                _ => true,
+                                            };
+                                            let wake = SessionWake {
+                                                session_id: key.to_string(),
+                                                running,
+                                                immediate,
+                                            };
+                                            if !dispatch_wake(&mut wakes, &out, wake).await {
+                                                return;
+                                            }
+                                        }
+                                        None => {
+                                            let session_id = key.to_string();
+                                            wakes.forget(&session_id);
+                                            let data = json!({
+                                                "sessionId": session_id,
+                                                "removed": true,
+                                            });
+                                            if send(&out, ServerFrame::event("session.changed", data))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if !interaction_in_scope(&forward_server, &forward_device, &event, scope) {
+                                    continue;
+                                }
+                                if let Some(frame) = interaction_event(&event) {
+                                    if send(&out, frame).await.is_err() {
+                                        return;
+                                    }
+                                }
                             }
-                            agi_protocol::api::ApiEvent::SessionRemoved { session } => {
-                                (MizarServer::in_scope(scope, session)
-                                    && forward_server.peer_owns(&forward_device, session))
-                                .then_some((session, None))
-                            }
-                            _ => None,
-                        };
-                        if let Some((key, running)) = changed {
-                            let data = match running {
-                                Some(running) => json!({
-                                    "sessionId": key.to_string(),
-                                    "running": running,
-                                }),
-                                None => json!({
-                                    "sessionId": key.to_string(),
-                                    "removed": true,
-                                }),
-                            };
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return,
+                        }
+                    }
+                    _ = sleep_until_wake(due), if due.is_some() => {
+                        for (session_id, running) in wakes.take_due(Instant::now()) {
+                            let data = json!({
+                                "sessionId": session_id,
+                                "running": running,
+                            });
                             if send(&out, ServerFrame::event("session.changed", data))
                                 .await
                                 .is_err()
                             {
                                 return;
                             }
-                            continue;
-                        }
-                        if !interaction_in_scope(&forward_server, &forward_device, &event, scope) {
-                            continue;
-                        }
-                        if let Some(frame) = interaction_event(&event) {
-                            if send(&out, frame).await.is_err() {
-                                return;
-                            }
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return,
                 }
             }
         })
@@ -7697,6 +7752,137 @@ async fn serve_peer(server: Arc<MizarServer>, peer: String, connection: Peer) {
     notifier.abort();
     drop(out);
     tracing::info!("mizar: {} disconnected", device.name);
+}
+
+/// Ordinary body updates for one session collapse inside this window.
+const SESSION_CHANGE_COALESCE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeAction {
+    Send,
+    Defer,
+}
+
+struct SessionWake {
+    session_id: String,
+    running: bool,
+    immediate: bool,
+}
+
+#[derive(Default)]
+struct WakeCoalescer {
+    last_sent: HashMap<String, Instant>,
+    pending: HashMap<String, (bool, Instant)>,
+}
+
+impl WakeCoalescer {
+    fn next_due(&self) -> Option<Instant> {
+        self.pending.values().map(|(_, due)| *due).min()
+    }
+
+    fn forget(&mut self, session_id: &str) {
+        self.last_sent.remove(session_id);
+        self.pending.remove(session_id);
+    }
+
+    fn mark_sent(&mut self, session_id: &str, now: Instant) {
+        self.last_sent.insert(session_id.to_string(), now);
+        self.pending.remove(session_id);
+    }
+
+    fn push(&mut self, wake: SessionWake, now: Instant) -> WakeAction {
+        if wake.immediate {
+            self.mark_sent(&wake.session_id, now);
+            return WakeAction::Send;
+        }
+        if let Some(last) = self.last_sent.get(&wake.session_id) {
+            let due = *last + SESSION_CHANGE_COALESCE;
+            if now < due {
+                self.pending.insert(wake.session_id, (wake.running, due));
+                return WakeAction::Defer;
+            }
+        }
+        self.mark_sent(&wake.session_id, now);
+        WakeAction::Send
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<(String, bool)> {
+        let due: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, (_, at))| *at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::new();
+        for id in due {
+            if let Some((running, _)) = self.pending.remove(&id) {
+                self.last_sent.insert(id.clone(), now);
+                out.push((id, running));
+            }
+        }
+        out
+    }
+}
+
+fn record_wakes_phone(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::TurnStart
+            | RecordKind::UserMessage
+            | RecordKind::AssistantMessage
+            | RecordKind::TurnEnd
+            | RecordKind::Notice
+    )
+}
+
+fn record_wakes_immediately(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::TurnStart | RecordKind::UserMessage | RecordKind::TurnEnd
+    )
+}
+
+fn session_wake_from_record(
+    scope: Option<EngineId>,
+    peer_owns: bool,
+    session: &SessionKey,
+    record: &Record,
+    running: bool,
+) -> Option<SessionWake> {
+    if !MizarServer::in_scope(scope, session) || !peer_owns || !record_wakes_phone(record.kind) {
+        return None;
+    }
+    Some(SessionWake {
+        session_id: session.to_string(),
+        running,
+        immediate: record_wakes_immediately(record.kind),
+    })
+}
+
+async fn dispatch_wake(
+    wakes: &mut WakeCoalescer,
+    out: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    wake: SessionWake,
+) -> bool {
+    let session_id = wake.session_id.clone();
+    let running = wake.running;
+    if wakes.push(wake, Instant::now()) == WakeAction::Defer {
+        return true;
+    }
+    let data = json!({
+        "sessionId": session_id,
+        "running": running,
+    });
+    send(out, ServerFrame::event("session.changed", data))
+        .await
+        .is_ok()
+}
+
+async fn sleep_until_wake(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Write one frame to the connection's writer task.
@@ -8729,6 +8915,136 @@ mod tests {
         assert!(subtitle.ends_with('…'));
         // No newline survived the cap either.
         assert!(!subtitle.contains('\n'));
+    }
+
+    fn wake_record(kind: RecordKind) -> Record {
+        Record::message(1, 1_000, Some(1), kind, "hello".to_string())
+    }
+
+    #[test]
+    fn a_visible_record_wakes_the_phone_and_a_foreign_engine_does_not() {
+        let opencode = SessionKey::new(EngineId::Opencode, "ses_1");
+        let dsh = SessionKey::new(EngineId::Dsh, "ses_1");
+        for kind in [
+            RecordKind::UserMessage,
+            RecordKind::AssistantMessage,
+            RecordKind::TurnEnd,
+            RecordKind::TurnStart,
+            RecordKind::Notice,
+        ] {
+            let wake = session_wake_from_record(
+                Some(EngineId::Opencode),
+                true,
+                &opencode,
+                &wake_record(kind),
+                true,
+            )
+            .expect("in-scope record wakes the phone");
+            assert_eq!(wake.session_id, opencode.to_string());
+            assert!(wake.running);
+            assert_eq!(
+                wake.immediate,
+                matches!(
+                    kind,
+                    RecordKind::UserMessage | RecordKind::TurnStart | RecordKind::TurnEnd
+                )
+            );
+        }
+        assert!(session_wake_from_record(
+            Some(EngineId::Dsh),
+            true,
+            &opencode,
+            &wake_record(RecordKind::UserMessage),
+            true,
+        )
+        .is_none());
+        assert!(session_wake_from_record(
+            Some(EngineId::Opencode),
+            false,
+            &opencode,
+            &wake_record(RecordKind::AssistantMessage),
+            true,
+        )
+        .is_none());
+        assert!(session_wake_from_record(
+            None,
+            true,
+            &opencode,
+            &wake_record(RecordKind::TurnEnd),
+            false,
+        )
+        .is_none());
+        assert!(session_wake_from_record(
+            Some(EngineId::Opencode),
+            true,
+            &dsh,
+            &wake_record(RecordKind::UserMessage),
+            true,
+        )
+        .is_none());
+        assert!(session_wake_from_record(
+            Some(EngineId::Opencode),
+            true,
+            &opencode,
+            &wake_record(RecordKind::ToolCall),
+            true,
+        )
+        .is_none());
+        let dsh_wake = session_wake_from_record(
+            Some(EngineId::Dsh),
+            true,
+            &dsh,
+            &wake_record(RecordKind::UserMessage),
+            false,
+        )
+        .expect("the scoped engine still wakes");
+        assert!(!dsh_wake.running);
+        assert!(dsh_wake.immediate);
+    }
+
+    #[test]
+    fn assistant_refreshes_coalesce_and_turn_boundaries_do_not() {
+        let start = Instant::now();
+        let mut wakes = WakeCoalescer::default();
+        let assistant = SessionWake {
+            session_id: "opencode:ses_1".to_string(),
+            running: true,
+            immediate: false,
+        };
+        assert_eq!(wakes.push(assistant, start), WakeAction::Send);
+        let grown = SessionWake {
+            session_id: "opencode:ses_1".to_string(),
+            running: true,
+            immediate: false,
+        };
+        assert_eq!(
+            wakes.push(grown, start + Duration::from_millis(100)),
+            WakeAction::Defer
+        );
+        assert!(wakes
+            .take_due(start + Duration::from_millis(200))
+            .is_empty());
+        let flushed = wakes.take_due(start + Duration::from_millis(250));
+        assert_eq!(flushed, vec![("opencode:ses_1".to_string(), true)]);
+
+        let user = SessionWake {
+            session_id: "opencode:ses_1".to_string(),
+            running: true,
+            immediate: true,
+        };
+        assert_eq!(
+            wakes.push(user, start + Duration::from_millis(260)),
+            WakeAction::Send
+        );
+        let turn_end = SessionWake {
+            session_id: "opencode:ses_1".to_string(),
+            running: false,
+            immediate: true,
+        };
+        assert_eq!(
+            wakes.push(turn_end, start + Duration::from_millis(270)),
+            WakeAction::Send
+        );
     }
 
     use agi_engine::{Answer, Engine, EngineEvent};

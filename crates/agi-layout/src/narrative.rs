@@ -439,8 +439,9 @@ impl NarrativeMachine {
     ///
     /// `ReplacedBody` is not a new append, so [`Self::on_record`] never sees it.
     /// A second assistant body with the same `seq` overwrites that part. Before
-    /// the segment settles, a non-final answer already on screen is refreshed.
-    /// After it settles, the final answer is replaced and pushed again.
+    /// the segment settles, the growing body is pushed as a non-final answer,
+    /// including the first time any answer is on screen. After it settles, the
+    /// final answer is replaced and pushed again.
     pub fn on_replaced_record(&mut self, record: &Record) -> Vec<NarrativeEvent> {
         if record.kind != RecordKind::AssistantMessage {
             return Vec::new();
@@ -592,9 +593,22 @@ impl NarrativeMachine {
         };
         // Text before the first tool of a burst was transitional. A settled
         // answer keeps its parts so a later same-seq replacement can rebuild it.
-        if !self.answer_finalized {
+        // Take only after confirming the answer is non-final: `take` first would
+        // drop a settled answer and could not put it back.
+        let cleared = if !self.answer_finalized {
             self.provisional_parts.clear();
-        }
+            if self
+                .active_answer
+                .as_ref()
+                .is_some_and(|answer| !answer.final_)
+            {
+                self.active_answer.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let idx = self.ensure_open(record.time, Some(record.seq));
         if let Some(turn) = record.turn {
             self.turn = Some(turn);
@@ -618,7 +632,20 @@ impl NarrativeMachine {
         };
         self.push_action(idx, action, call);
         self.sync_thinking(record.time);
-        self.emit(idx)
+        let mut events = self.emit(idx);
+        if let Some(cleared) = cleared {
+            // The phone already painted this transitional text. An empty full
+            // frame is what `NarrativeReducer.applyAnswer` uses to clear it.
+            events.push(NarrativeEvent::Answer(NarrativeAnswerEvent {
+                session_id: self.session_id.clone(),
+                segment_id: cleared.segment_id,
+                turn: cleared.turn,
+                delta: String::new(),
+                full: true,
+                final_: false,
+            }));
+        }
+        events
     }
 
     fn on_tool_result(&mut self, record: &Record) -> Vec<NarrativeEvent> {
@@ -659,13 +686,16 @@ impl NarrativeMachine {
         self.note_aside(text, known);
         if known {
             self.replace_provisional(record.seq, text);
-            return Vec::new();
+            if self.answer_finalized || self.answer_is_busy() {
+                return Vec::new();
+            }
+            return self.refresh_nonfinal_answer();
         }
         if self.answer_finalized || self.answer_is_busy() {
             return Vec::new();
         }
         self.provisional_parts.push((record.seq, text.to_string()));
-        Vec::new()
+        self.take_answer(false).into_iter().collect()
     }
 
     fn should_steer(&self) -> bool {
@@ -875,21 +905,17 @@ impl NarrativeMachine {
     }
 
     fn refresh_nonfinal_answer(&mut self) -> Vec<NarrativeEvent> {
-        let Some(current) = self.active_answer.clone() else {
-            return Vec::new();
-        };
-        if current.final_ {
+        let text = self.provisional_text();
+        if text.is_empty() {
             return Vec::new();
         }
         let Some(seg) = self.segments.last() else {
             return Vec::new();
         };
-        if current.segment_id != seg.segment_id {
-            return Vec::new();
-        }
-        let text = self.provisional_text();
-        if text.is_empty() || text == current.text {
-            return Vec::new();
+        if let Some(current) = &self.active_answer {
+            if current.final_ || current.segment_id != seg.segment_id || current.text == text {
+                return Vec::new();
+            }
         }
         self.publish_answer(seg.segment_id.clone(), seg.turn, text, false)
     }
@@ -3890,10 +3916,11 @@ mod tests {
         before.on_record(&user(1, 1_000, 45, "现在几点"));
         before.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
         let replaced_early = before.on_replaced_record(&assistant(8, 1_500, 45, &full));
-        assert!(
-            answers(&replaced_early).is_empty(),
-            "no answer is on screen yet, so the part is stored for settlement"
-        );
+        let early = answers(&replaced_early);
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0].delta, full);
+        assert!(early[0].full);
+        assert!(!early[0].final_);
         let settled = before.on_turn_settled(State::Done, None, false);
         let answer = answers(&settled);
         assert_eq!(answer.len(), 1);
@@ -3911,10 +3938,14 @@ mod tests {
 
         let mut streaming = machine(NarrativeLocale::Zh);
         streaming.on_record(&user(1, 1_000, 45, "现在几点"));
-        streaming.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        let streamed = streaming.on_record(&assistant(8, 1_200, 45, "截至 **22:53"));
+        assert_eq!(answers(&streamed)[0].delta, "截至 **22:53");
+        assert!(!answers(&streamed)[0].final_);
         let asked = streaming.on_interaction_requested(InteractionKind::Question, None);
-        assert_eq!(answers(&asked)[0].delta, "截至 **22:53");
-        assert!(!answers(&asked)[0].final_);
+        assert!(
+            answers(&asked).is_empty(),
+            "the streamed answer is already on screen"
+        );
         let refreshed = streaming.on_replaced_record(&assistant(8, 1_500, 45, &full));
         let answer = answers(&refreshed);
         assert_eq!(answer.len(), 1);
@@ -3949,6 +3980,53 @@ mod tests {
         assert_eq!(active.text, full);
         assert!(active.final_);
         assert_eq!(active.text.chars().count(), 425);
+    }
+
+    #[test]
+    fn a_growing_assistant_body_reaches_the_phone_before_the_turn_ends() {
+        let mut session = machine(NarrativeLocale::Zh);
+        session.on_record(&user(1, 1_000, 3, "解释一下"));
+        let first = session.on_record(&assistant(8, 1_200, 3, "正在"));
+        let answer = answers(&first);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, "正在");
+        assert!(!answer[0].final_);
+        let grown = session.on_replaced_record(&assistant(8, 1_400, 3, "正在写完整的回答"));
+        let answer = answers(&grown);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, "正在写完整的回答");
+        assert!(answer[0].full);
+        assert!(!answer[0].final_);
+        assert!(
+            !session
+                .snapshot()
+                .active_answer
+                .expect("the live answer stays")
+                .final_
+        );
+    }
+
+    #[test]
+    fn a_tool_after_streamed_text_does_not_freeze_that_text_as_the_answer() {
+        let mut session = machine(NarrativeLocale::Zh);
+        session.on_record(&user(1, 1_000, 1, "查一下"));
+        session.on_record(&assistant(2, 1_100, 1, "先看一下"));
+        assert!(session.snapshot().active_answer.is_some());
+        let cleared = session.on_record(&call(3, 1_200, 1, "c1", "read", r#"{"path":"A.swift"}"#));
+        assert!(
+            answers(&cleared)
+                .iter()
+                .any(|answer| { answer.delta.is_empty() && answer.full && !answer.final_ }),
+            "the phone must be told to clear the transitional text"
+        );
+        assert!(session.snapshot().active_answer.is_none());
+        session.on_record(&result(4, 1_300, 1, "c1", "ok"));
+        session.on_record(&assistant(5, 1_400, 1, "真正的回答"));
+        let settled = session.on_turn_settled(State::Done, None, false);
+        let answer = answers(&settled);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].delta, "真正的回答");
+        assert!(answer[0].final_);
     }
 
     #[test]

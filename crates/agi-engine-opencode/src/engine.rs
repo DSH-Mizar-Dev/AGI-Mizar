@@ -101,6 +101,63 @@ struct Cache {
     operations: HashMap<String, String>,
 }
 
+/// How often a streamed assistant body is re-read. OpenCode emits a
+/// `session.text.delta` per token; one read per burst is enough for the phone.
+const TEXT_REFRESH_INTERVAL: Duration = Duration::from_millis(350);
+/// How often a quiet session is compared with the server. Short turns can
+/// finish between SSE events, so this is tighter than the old 30s pass.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
+const INFO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Coalesces message re-reads so a burst of SSE events cannot stall the stream.
+#[derive(Default)]
+struct RefreshGate {
+    /// Sessions whose `refresh_records` task is currently running.
+    inflight: HashSet<String>,
+    /// A follow-up read requested while one was already running.
+    pending: HashMap<String, RefreshFollowUp>,
+    /// Sessions whose streamed text changed and needs one throttled re-read.
+    text_dirty: HashSet<String>,
+    /// Bumped whenever a session is marked running, including a continuation
+    /// that was already running. An idle announcement that captured an older
+    /// value is dropped, so a turn that restarted mid-read stays running.
+    running_epoch: HashMap<String, u64>,
+}
+
+/// One queued re-read. Flags only upgrade: a later request cannot clear
+/// `wait_for_end` or `announce_after` that an earlier request already asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefreshFollowUp {
+    /// The follow-up must wait until the latest turn has a `TurnEnd`.
+    wait_for_end: bool,
+    /// After that read, publish `running = false` if `running_epoch` still
+    /// matches the generation captured when the idle announcement was scheduled.
+    announce_after: bool,
+    /// Generation captured when this idle announcement was scheduled.
+    running_epoch: u64,
+}
+
+/// OR-merge. A plain text refresh must not clear an idle announcement or move
+/// its captured epoch backwards.
+fn merge_follow_up(slot: RefreshFollowUp, incoming: RefreshFollowUp) -> RefreshFollowUp {
+    let running_epoch = if incoming.announce_after {
+        slot.running_epoch.max(incoming.running_epoch)
+    } else {
+        slot.running_epoch
+    };
+    RefreshFollowUp {
+        wait_for_end: slot.wait_for_end || incoming.wait_for_end,
+        announce_after: slot.announce_after || incoming.announce_after,
+        running_epoch,
+    }
+}
+
+enum ServiceProbe {
+    Healthy,
+    Failed,
+    TimedOut,
+}
+
 /// The OpenCode adapter. One instance per computer.
 pub struct OpenCodeEngine {
     config: OpenCodeConfig,
@@ -108,6 +165,7 @@ pub struct OpenCodeEngine {
     health: Mutex<Health>,
     events: broadcast::Sender<EngineEvent>,
     cache: Mutex<Cache>,
+    refresh_gate: Mutex<RefreshGate>,
     seq_mode: SeqMode,
 }
 
@@ -121,6 +179,7 @@ impl OpenCodeEngine {
             health: Mutex::new(Health::default()),
             events,
             cache: Mutex::new(Cache::default()),
+            refresh_gate: Mutex::new(RefreshGate::default()),
             seq_mode: SeqMode::Timestamp,
         });
         let runner = Arc::clone(&engine);
@@ -132,6 +191,141 @@ impl OpenCodeEngine {
         self.cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn refresh_gate(&self) -> std::sync::MutexGuard<'_, RefreshGate> {
+        self.refresh_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn note_text_delta(&self, session_id: &str) {
+        self.refresh_gate()
+            .text_dirty
+            .insert(session_id.to_string());
+    }
+
+    fn clear_text_dirty(&self, session_id: &str) {
+        self.refresh_gate().text_dirty.remove(session_id);
+    }
+
+    fn drain_text_dirty(&self) -> Vec<String> {
+        self.refresh_gate().text_dirty.drain().collect()
+    }
+
+    /// Read one session's messages off the event loop. A second request for the
+    /// same session waits and runs once after the current read, so a delta
+    /// burst cannot stack HTTP calls or fill the SSE channel.
+    ///
+    /// `announce_after` publishes `running = false` only after that read returns.
+    /// Doing it earlier lets `SessionUpdated` reach Core before the finishing
+    /// `AssistantMessage` and `TurnEnd`, and Core then settles the open segment
+    /// as interrupted.
+    fn schedule_records(
+        self: &Arc<Self>,
+        service: Service,
+        session_id: String,
+        wait_for_end: bool,
+        announce_after: bool,
+    ) {
+        let request = {
+            let mut gate = self.refresh_gate();
+            let running_epoch = if announce_after {
+                gate.running_epoch.get(&session_id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let incoming = RefreshFollowUp {
+                wait_for_end,
+                announce_after,
+                running_epoch,
+            };
+            if gate.inflight.contains(&session_id) {
+                let merged = merge_follow_up(
+                    gate.pending.get(&session_id).copied().unwrap_or_default(),
+                    incoming,
+                );
+                gate.pending.insert(session_id, merged);
+                return;
+            }
+            gate.inflight.insert(session_id.clone());
+            incoming
+        };
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut request = request;
+            loop {
+                engine
+                    .refresh_records(&service, &session_id, request.wait_for_end)
+                    .await;
+                if request.announce_after {
+                    engine
+                        .announce_idle_if_current(&service, &session_id, request.running_epoch)
+                        .await;
+                }
+                let next = {
+                    let mut gate = engine.refresh_gate();
+                    if let Some(next) = gate.pending.remove(&session_id) {
+                        Some(next)
+                    } else {
+                        gate.inflight.remove(&session_id);
+                        None
+                    }
+                };
+                let Some(next) = next else { break };
+                request = next;
+            }
+        });
+    }
+
+    fn bump_running_epoch(&self, session_id: &str) {
+        let mut gate = self.refresh_gate();
+        let slot = gate
+            .running_epoch
+            .entry(session_id.to_string())
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+
+    fn running_epoch_of(&self, session_id: &str) -> u64 {
+        self.refresh_gate()
+            .running_epoch
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Drop `running` and emit `SessionUpdated` after the finishing records.
+    /// A newer epoch means a turn started during the read: leave that turn
+    /// running, and republish if the idle event already went out stale.
+    async fn announce_idle_if_current(
+        &self,
+        service: &Service,
+        session_id: &str,
+        captured_epoch: u64,
+    ) {
+        if self.running_epoch_of(session_id) != captured_epoch {
+            return;
+        }
+        self.cache().running.remove(session_id);
+        if self.running_epoch_of(session_id) != captured_epoch {
+            self.cache().running.insert(session_id.to_string());
+            return;
+        }
+        self.refresh_one(service, session_id).await;
+        if self.running_epoch_of(session_id) != captured_epoch
+            && self.cache().running.contains(session_id)
+        {
+            self.refresh_one(service, session_id).await;
+        }
+    }
+
+    async fn probe_service(&self, service: &Service) -> ServiceProbe {
+        match tokio::time::timeout(INFO_PROBE_TIMEOUT, service.info()).await {
+            Ok(Ok(_)) => ServiceProbe::Healthy,
+            Ok(Err(_)) => ServiceProbe::Failed,
+            Err(_) => ServiceProbe::TimedOut,
+        }
     }
 
     fn health(&self) -> std::sync::MutexGuard<'_, Health> {
@@ -257,11 +451,11 @@ impl OpenCodeEngine {
     }
 
     async fn seed(&self, service: &Service) {
-        self.refresh_sessions(service).await;
+        let _stale = self.refresh_sessions(service).await;
         self.refresh_interactions(service).await;
     }
 
-    async fn event_loop(&self) {
+    async fn event_loop(self: &Arc<Self>) {
         let Ok(service) = self.service().await else {
             return;
         };
@@ -269,8 +463,28 @@ impl OpenCodeEngine {
         // is listing sessions must not fall into a gap with no event stream.
         let (handle, mut events) = service.spawn_events();
         let _guard = AbortTask(handle);
+        let text_flush = {
+            let engine = Arc::clone(self);
+            let flush_service = service.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(TEXT_REFRESH_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    for session_id in engine.drain_text_dirty() {
+                        engine.schedule_records(flush_service.clone(), session_id, false, false);
+                    }
+                }
+            })
+        };
+        let _text_flush = AbortTask(text_flush);
         self.seed(&service).await;
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // `interval` fires immediately. The seed read just happened, so drop
+        // that first tick and wait a full period before reconciling.
+        interval.tick().await;
+        let mut info_failures: u32 = 0;
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -280,6 +494,17 @@ impl OpenCodeEngine {
                     }
                 }
                 _ = interval.tick() => {
+                    match self.probe_service(&service).await {
+                        ServiceProbe::Healthy => info_failures = 0,
+                        ServiceProbe::TimedOut => break,
+                        ServiceProbe::Failed => {
+                            info_failures = info_failures.saturating_add(1);
+                            if info_failures >= 2 {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     self.reconcile(&service).await;
                 }
             }
@@ -288,7 +513,7 @@ impl OpenCodeEngine {
 
     /// One server event. `false` means the stream is gone and the supervisor
     /// should rediscover and resubscribe.
-    async fn handle_event(&self, service: &Service, event: Value) -> bool {
+    async fn handle_event(self: &Arc<Self>, service: &Service, event: Value) -> bool {
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         if event_type == "probe.stream_error" {
             let message = event
@@ -306,12 +531,25 @@ impl OpenCodeEngine {
             return false;
         }
         let data = event.get("data").unwrap_or(&Value::Null);
-        let session_id = data
-            .get("sessionID")
-            .and_then(Value::as_str)
-            .or_else(|| data.pointer("/form/sessionID").and_then(Value::as_str))
-            .map(str::to_string);
-        let refresh_session = session_id.clone();
+        let session_id = session_id_of(data);
+
+        if event_marks_running(event_type) {
+            if let Some(session_id) = &session_id {
+                // Bump even when the session is already running. A continuation
+                // (`synthetic` / `step.started`) must invalidate an in-flight
+                // idle announcement that captured the previous epoch.
+                self.bump_running_epoch(session_id);
+                let inserted = self.cache().running.insert(session_id.clone());
+                // Step and synthetic wakes only announce when the session was
+                // idle. Inbox and execution start announce every time, because
+                // that is the moment the phone should show a new user message.
+                let announce =
+                    inserted || !matches!(event_type, "session.synthetic" | "session.step.started");
+                if announce {
+                    self.refresh_one(service, session_id).await;
+                }
+            }
+        }
 
         match event_type {
             "session.created"
@@ -323,73 +561,106 @@ impl OpenCodeEngine {
             | "session.model.selected"
             | "session.moved"
             | "session.metadata.updated" => {
-                if let Some(session_id) = session_id {
-                    self.refresh_one(service, &session_id).await;
+                if let Some(session_id) = &session_id {
+                    self.refresh_one(service, session_id).await;
                 }
             }
             "session.archived" | "session.deleted" => {
-                if let Some(session_id) = session_id {
-                    self.forget_session(&session_id).await;
+                if let Some(session_id) = &session_id {
+                    self.forget_session(session_id).await;
                 }
             }
             "session.execution.started" => {
-                if let Some(session_id) = session_id {
-                    self.cache().running.insert(session_id.clone());
-                    self.refresh_one(service, &session_id).await;
-                    self.refresh_records(service, &session_id, false).await;
+                if let Some(session_id) = &session_id {
+                    self.schedule_records(service.clone(), session_id.clone(), false, false);
                 }
             }
             "session.execution.succeeded"
             | "session.execution.failed"
             | "session.execution.interrupted"
             | "session.idle" => {
-                if let Some(session_id) = session_id {
-                    self.cache().running.remove(&session_id);
-                    self.refresh_records(service, &session_id, true).await;
-                    self.refresh_one(service, &session_id).await;
+                if let Some(session_id) = &session_id {
+                    // Keep `running` until the spawned read has emitted the
+                    // final assistant message and `TurnEnd`.
+                    self.schedule_records(service.clone(), session_id.clone(), true, true);
                 }
             }
-            "session.message.content.updated"
-            | "session.compaction.started"
-            | "session.compaction.ended"
-            | "session.compaction.failed" => {
-                if let Some(session_id) = session_id {
-                    self.refresh_records(service, &session_id, false).await;
+            "session.status" => {
+                if let Some(session_id) = &session_id {
+                    if let Some(running) = session_status_running(data) {
+                        let was = self.cache().running.contains(session_id);
+                        if was != running {
+                            if running {
+                                self.bump_running_epoch(session_id);
+                                self.cache().running.insert(session_id.clone());
+                                self.refresh_one(service, session_id).await;
+                                self.schedule_records(
+                                    service.clone(),
+                                    session_id.clone(),
+                                    false,
+                                    false,
+                                );
+                            } else {
+                                self.schedule_records(
+                                    service.clone(),
+                                    session_id.clone(),
+                                    true,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "session.text.started" => {
+                if let Some(session_id) = &session_id {
+                    self.push_activity(session_id, ActivityKind::Output, "writing", "");
                 }
             }
             "session.text.delta" => {
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = &session_id {
                     let text = data.get("delta").and_then(Value::as_str).unwrap_or("");
-                    self.push_activity(&session_id, ActivityKind::Output, "writing", text);
+                    self.push_activity(session_id, ActivityKind::Output, "writing", text);
+                    self.note_text_delta(session_id);
+                }
+            }
+            "session.text.ended" => {
+                if let Some(session_id) = &session_id {
+                    self.clear_text_dirty(session_id);
                 }
             }
             "session.reasoning.delta" => {
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = &session_id {
                     let text = data.get("delta").and_then(Value::as_str).unwrap_or("");
-                    self.push_activity(&session_id, ActivityKind::Thinking, "thinking", text);
+                    self.push_activity(session_id, ActivityKind::Thinking, "thinking", text);
                 }
             }
             "session.tool.called" => {
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = &session_id {
                     let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    self.push_activity(&session_id, ActivityKind::Tool, name, &data.to_string());
+                    self.push_activity(session_id, ActivityKind::Tool, name, &data.to_string());
                 }
             }
             "session.tool.success" | "session.tool.failed" => {
-                if let Some(session_id) = session_id {
+                if let Some(session_id) = &session_id {
                     let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    self.push_activity(&session_id, ActivityKind::Output, name, "");
+                    self.push_activity(session_id, ActivityKind::Output, name, "");
                 }
             }
-            "shell.started" => {
-                if let Some(session_id) = session_id {
+            "shell.started" | "session.shell.started" | "shell.created" => {
+                if let Some(session_id) = &session_id {
                     let command = data.get("command").and_then(Value::as_str).unwrap_or("");
-                    self.push_activity(&session_id, ActivityKind::Command, "shell", command);
+                    self.push_activity(session_id, ActivityKind::Command, "shell", command);
                 }
             }
-            "shell.exited" | "shell.deleted" => {
-                if let Some(session_id) = session_id {
-                    self.push_activity(&session_id, ActivityKind::Output, "shell", "");
+            "shell.exited" | "shell.deleted" | "session.shell.ended" => {
+                if let Some(session_id) = &session_id {
+                    self.push_activity(session_id, ActivityKind::Output, "shell", "");
+                }
+            }
+            "session.usage.updated" | "session.permissions" => {
+                if let Some(session_id) = &session_id {
+                    self.refresh_one(service, session_id).await;
                 }
             }
             "permission.asked" => {
@@ -423,29 +694,33 @@ impl OpenCodeEngine {
             }
             _ => {}
         }
-        if let Some(session_id) = refresh_session.as_deref() {
+        if let Some(session_id) = session_id.as_deref() {
             if event_refreshes_records(event_type) {
-                self.refresh_records(service, session_id, false).await;
+                self.schedule_records(service.clone(), session_id.to_string(), false, false);
             }
         }
         true
     }
 
-    async fn reconcile(&self, service: &Service) {
-        self.refresh_sessions(service).await;
-        let running: Vec<String> = self.cache().running.iter().cloned().collect();
-        for session_id in running {
-            self.refresh_records(service, &session_id, false).await;
+    async fn reconcile(self: &Arc<Self>, service: &Service) {
+        let stale = self.refresh_sessions(service).await;
+        let mut targets: HashSet<String> = self.cache().running.iter().cloned().collect();
+        targets.extend(stale);
+        for session_id in targets {
+            self.schedule_records(service.clone(), session_id, false, false);
         }
         self.refresh_interactions(service).await;
     }
 
-    async fn refresh_sessions(&self, service: &Service) {
+    /// Refresh the session list. The returned ids are the ones whose
+    /// `time.updated` moved or whose running bit flipped, so a short turn that
+    /// never stayed in `cache.running` is still re-read.
+    async fn refresh_sessions(&self, service: &Service) -> Vec<String> {
         let raw = match service.list_sessions(false).await {
             Ok(raw) => raw,
             Err(error) => {
                 tracing::warn!(%error, "OpenCode session list failed");
-                return;
+                return Vec::new();
             }
         };
         let active = match service.active_sessions().await {
@@ -453,6 +728,7 @@ impl OpenCodeEngine {
             Err(_) => self.cache().running.clone(),
         };
         let old: HashMap<String, Value> = self.cache().sessions.clone();
+        let old_running = self.cache().running.clone();
         let new_ids: HashSet<String> = raw
             .iter()
             .filter_map(mapping::raw_session_id)
@@ -465,7 +741,7 @@ impl OpenCodeEngine {
                     cache.sessions.insert(id.to_string(), value.clone());
                 }
             }
-            cache.running = active;
+            cache.running = active.clone();
         }
         for id in old.keys().filter(|id| !new_ids.contains(*id)) {
             self.emit(EngineEvent::SessionRemoved(SessionKey::new(
@@ -473,17 +749,28 @@ impl OpenCodeEngine {
                 id.clone(),
             )));
         }
+        let mut stale = Vec::new();
         for value in &raw {
             let Some(id) = mapping::raw_session_id(value) else {
                 continue;
             };
-            if old.get(id).map(session_signature) == Some(session_signature(value)) {
+            let diff = session_refresh_diff(
+                old.get(id),
+                value,
+                old_running.contains(id),
+                active.contains(id),
+            );
+            if diff.records_stale {
+                stale.push(id.to_string());
+            }
+            if !diff.emit_updated {
                 continue;
             }
             if let Some(session) = self.session_from_raw(value) {
                 self.emit(EngineEvent::SessionUpdated(session));
             }
         }
+        stale
     }
 
     async fn refresh_one(&self, service: &Service, session_id: &str) {
@@ -552,10 +839,15 @@ impl OpenCodeEngine {
             let seen = cache.seen.entry(session_id.to_string()).or_default();
             if seen.is_empty() {
                 // The first live refresh is not a history replay. Seed every
-                // turn except the open one; the host reads history through
-                // `records`, and only the open turn belongs in the event stream.
+                // finished turn. An open turn, and a turn we are explicitly
+                // waiting to finish, still go out on the event stream. A turn
+                // that already ended (inbox enqueue before the new user message
+                // is stored) is seeded too, so the previous turn is not replayed.
+                let emit_latest = first_refresh_emits_latest(wait_for_end, &projection);
                 for projected in &projection.records {
-                    if projection.turns > 0 && projected.record.turn == Some(projection.turns) {
+                    let is_latest =
+                        projection.turns > 0 && projected.record.turn == Some(projection.turns);
+                    if is_latest && emit_latest {
                         continue;
                     }
                     seen.insert(
@@ -1564,35 +1856,145 @@ fn parse_active(value: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// OpenCode 2.6 emits inbox delivery and step/tool lifecycle events rather
-/// than the older `session.message.content.updated` alone. Re-read messages on
-/// these edges so a prompt delivered after `execution.started` is not missed
-/// until the turn ends.
+/// OpenCode 2.6.7 emits inbox, shell, synthetic and text lifecycle events in
+/// addition to the older content-updated edge. Re-read messages on these so a
+/// prompt is not stuck until the turn ends. Token deltas are throttled
+/// separately and are intentionally absent here.
 fn event_refreshes_records(event_type: &str) -> bool {
     matches!(
         event_type,
-        "session.inbox.delivered"
+        "session.inbox.enqueued"
+            | "session.inbox.delivered"
+            | "session.synthetic"
             | "session.step.started"
             | "session.step.ended"
             | "session.step.failed"
+            | "session.text.started"
             | "session.text.ended"
             | "session.reasoning.ended"
+            | "session.message.content.updated"
+            | "session.compaction.started"
+            | "session.compaction.ended"
+            | "session.compaction.failed"
             | "session.tool.called"
             | "session.tool.success"
             | "session.tool.failed"
             | "shell.started"
             | "shell.exited"
+            | "shell.created"
+            | "session.shell.started"
+            | "session.shell.ended"
     )
 }
 
+/// Events that mean the session is executing, including a background wake that
+/// does not emit `session.execution.started`.
+fn event_marks_running(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "session.inbox.enqueued"
+            | "session.inbox.delivered"
+            | "session.execution.started"
+            | "session.synthetic"
+            | "session.step.started"
+    )
+}
+
+fn session_id_of(data: &Value) -> Option<String> {
+    data.get("sessionID")
+        .and_then(Value::as_str)
+        .or_else(|| data.pointer("/form/sessionID").and_then(Value::as_str))
+        .or_else(|| data.pointer("/session/id").and_then(Value::as_str))
+        .or_else(|| data.pointer("/message/sessionID").and_then(Value::as_str))
+        .or_else(|| data.pointer("/info/sessionID").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+/// `session.status` carries either `"busy"` / `"idle"` or `{ "type": "busy" }`.
+/// `Some(true)` is executing. Unknown shapes return `None` so a status we do
+/// not understand cannot flip the running bit.
+fn session_status_running(data: &Value) -> Option<bool> {
+    let status = data.get("status")?;
+    let kind = status
+        .as_str()
+        .or_else(|| status.get("type").and_then(Value::as_str))?;
+    match kind {
+        "busy" | "running" | "retry" => Some(true),
+        "idle" => Some(false),
+        _ => None,
+    }
+}
+
 fn has_turn_end(projection: &Projection) -> bool {
-    // A previous turn's end is not this turn's end. `turns` is the last user
-    // turn the projection saw, which is the one the execution event is about.
-    projection.turns > 0
-        && projection.records.iter().any(|projected| {
-            projected.record.kind == RecordKind::TurnEnd
-                && projected.record.turn == Some(projection.turns)
-        })
+    // The latest turn can contain an earlier `TurnEnd` from a background wake.
+    // The turn is finished only when its last substantive record is that end.
+    last_substantive(projection).is_some_and(|record| record.kind == RecordKind::TurnEnd)
+}
+
+fn last_substantive(projection: &Projection) -> Option<&Record> {
+    if projection.turns == 0 {
+        return None;
+    }
+    let turn = Some(projection.turns);
+    projection
+        .records
+        .iter()
+        .rev()
+        .find(|projected| projected.record.turn == turn && is_substantive(projected.record.kind))
+        .map(|projected| &projected.record)
+}
+
+fn is_substantive(kind: RecordKind) -> bool {
+    matches!(
+        kind,
+        RecordKind::TurnStart
+            | RecordKind::UserMessage
+            | RecordKind::AssistantMessage
+            | RecordKind::ToolCall
+            | RecordKind::ToolResult
+            | RecordKind::TurnEnd
+    )
+}
+
+/// `true` when the newest turn should be emitted on a first refresh.
+fn first_refresh_emits_latest(wait_for_end: bool, projection: &Projection) -> bool {
+    if projection.turns == 0 {
+        return false;
+    }
+    wait_for_end || !has_turn_end(projection)
+}
+
+struct SessionRefreshDiff {
+    emit_updated: bool,
+    records_stale: bool,
+}
+
+fn time_updated(value: &Value) -> i64 {
+    value
+        .pointer("/time/updated")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
+fn session_refresh_diff(
+    old: Option<&Value>,
+    new: &Value,
+    was_running: bool,
+    now_running: bool,
+) -> SessionRefreshDiff {
+    let signature_changed = match old {
+        Some(old) => session_signature(old) != session_signature(new),
+        None => true,
+    };
+    let updated_changed = match old {
+        Some(old) => time_updated(old) != time_updated(new),
+        None => true,
+    };
+    let running_changed = was_running != now_running;
+    SessionRefreshDiff {
+        emit_updated: signature_changed || running_changed,
+        records_stale: updated_changed || running_changed,
+    }
 }
 
 fn session_signature(value: &Value) -> String {
@@ -1708,19 +2110,27 @@ fn is_not_found(error: &ServiceError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projection::SeqMode;
+    use serde_json::{json, Value};
 
     #[test]
     fn inbox_delivery_and_step_events_refresh_records() {
         for event in [
+            "session.inbox.enqueued",
             "session.inbox.delivered",
+            "session.synthetic",
             "session.step.started",
             "session.step.ended",
             "session.step.failed",
+            "session.text.started",
             "session.text.ended",
             "session.tool.success",
             "session.tool.failed",
             "shell.started",
             "shell.exited",
+            "shell.created",
+            "session.shell.started",
+            "session.shell.ended",
         ] {
             assert!(event_refreshes_records(event), "{event}");
         }
@@ -1729,8 +2139,229 @@ mod tests {
             "session.reasoning.delta",
             "session.execution.started",
             "session.usage.updated",
+            "session.permissions",
+            "session.status",
         ] {
             assert!(!event_refreshes_records(event), "{event}");
         }
+    }
+
+    #[test]
+    fn wake_events_mark_the_session_running() {
+        for event in [
+            "session.inbox.enqueued",
+            "session.inbox.delivered",
+            "session.execution.started",
+            "session.synthetic",
+            "session.step.started",
+        ] {
+            assert!(event_marks_running(event), "{event}");
+        }
+        assert!(!event_marks_running("session.text.delta"));
+        assert!(!event_marks_running("session.status"));
+        assert!(!event_marks_running("session.idle"));
+    }
+
+    #[test]
+    fn session_id_reads_each_opencode_2_6_shape() {
+        assert_eq!(
+            session_id_of(&json!({ "sessionID": "ses_direct" })).as_deref(),
+            Some("ses_direct")
+        );
+        assert_eq!(
+            session_id_of(&json!({ "form": { "sessionID": "ses_form" } })).as_deref(),
+            Some("ses_form")
+        );
+        assert_eq!(
+            session_id_of(&json!({ "session": { "id": "ses_nested" } })).as_deref(),
+            Some("ses_nested")
+        );
+        assert_eq!(
+            session_id_of(&json!({ "message": { "sessionID": "ses_message" } })).as_deref(),
+            Some("ses_message")
+        );
+        assert_eq!(
+            session_id_of(&json!({ "info": { "sessionID": "ses_info" } })).as_deref(),
+            Some("ses_info")
+        );
+        assert_eq!(session_id_of(&json!({ "other": "nope" })), None);
+    }
+
+    #[test]
+    fn session_status_parses_strings_and_objects() {
+        assert_eq!(
+            session_status_running(&json!({ "status": "busy" })),
+            Some(true)
+        );
+        assert_eq!(
+            session_status_running(&json!({ "status": "running" })),
+            Some(true)
+        );
+        assert_eq!(
+            session_status_running(&json!({ "status": "idle" })),
+            Some(false)
+        );
+        assert_eq!(
+            session_status_running(&json!({ "status": { "type": "busy" } })),
+            Some(true)
+        );
+        assert_eq!(
+            session_status_running(&json!({ "status": { "type": "idle" } })),
+            Some(false)
+        );
+        assert_eq!(
+            session_status_running(&json!({ "status": { "type": "retry" } })),
+            Some(true)
+        );
+        assert_eq!(session_status_running(&json!({})), None);
+        assert_eq!(
+            session_status_running(&json!({ "status": { "type": "mystery" } })),
+            None
+        );
+    }
+
+    #[test]
+    fn a_running_bit_change_updates_the_session_even_when_the_row_is_unchanged() {
+        let row = json!({
+            "id": "ses_1",
+            "title": "same",
+            "time": { "updated": 50 },
+        });
+        let idle = session_refresh_diff(Some(&row), &row, true, false);
+        assert!(idle.emit_updated);
+        assert!(idle.records_stale);
+
+        let still = session_refresh_diff(Some(&row), &row, false, false);
+        assert!(!still.emit_updated);
+        assert!(!still.records_stale);
+
+        let moved = json!({
+            "id": "ses_1",
+            "title": "same",
+            "time": { "updated": 80 },
+        });
+        let advanced = session_refresh_diff(Some(&row), &moved, false, false);
+        assert!(advanced.emit_updated);
+        assert!(advanced.records_stale);
+
+        let renamed = json!({
+            "id": "ses_1",
+            "title": "renamed",
+            "time": { "updated": 50 },
+        });
+        let title_only = session_refresh_diff(Some(&row), &renamed, false, false);
+        assert!(title_only.emit_updated);
+        assert!(!title_only.records_stale);
+    }
+
+    #[test]
+    fn has_turn_end_ignores_an_earlier_end_after_a_background_resume() {
+        let finished = crate::projection::project(&resume_messages(true), SeqMode::Timestamp);
+        assert!(has_turn_end(&finished));
+        let resumed = crate::projection::project(&resume_messages(false), SeqMode::Timestamp);
+        assert!(
+            !has_turn_end(&resumed),
+            "the idle from before the wake must not finish the resumed turn"
+        );
+        assert!(!first_refresh_emits_latest(false, &finished));
+        assert!(first_refresh_emits_latest(true, &finished));
+        assert!(first_refresh_emits_latest(false, &resumed));
+    }
+
+    fn resume_messages(with_final_idle: bool) -> Vec<Value> {
+        let mut messages = vec![
+            json!({
+                "id": "msg_u1",
+                "type": "user",
+                "time": { "created": 1000 },
+                "text": "go",
+            }),
+            json!({
+                "id": "msg_a1",
+                "type": "assistant",
+                "time": { "created": 1010 },
+                "content": [{ "type": "text", "text": "started" }],
+            }),
+            json!({
+                "id": "msg_i1",
+                "type": "idle",
+                "time": { "created": 1020 },
+                "outcome": "succeeded",
+            }),
+            json!({
+                "id": "msg_syn",
+                "type": "synthetic",
+                "time": { "created": 1030 },
+                "text": "wake",
+            }),
+            json!({
+                "id": "msg_a2",
+                "type": "assistant",
+                "time": { "created": 1040 },
+                "content": [{ "type": "text", "text": "still going" }],
+            }),
+        ];
+        if with_final_idle {
+            messages.push(json!({
+                "id": "msg_i2",
+                "type": "idle",
+                "time": { "created": 1050 },
+                "outcome": "succeeded",
+            }));
+        }
+        messages
+    }
+
+    #[test]
+    fn follow_up_merges_wait_for_end_and_announce_after() {
+        let wait = RefreshFollowUp {
+            wait_for_end: true,
+            announce_after: false,
+            running_epoch: 0,
+        };
+        let announce_at = |epoch: u64| RefreshFollowUp {
+            wait_for_end: false,
+            announce_after: true,
+            running_epoch: epoch,
+        };
+        let idle_at = |epoch: u64| RefreshFollowUp {
+            wait_for_end: true,
+            announce_after: true,
+            running_epoch: epoch,
+        };
+
+        assert_eq!(merge_follow_up(RefreshFollowUp::default(), wait), wait);
+        assert_eq!(
+            merge_follow_up(RefreshFollowUp::default(), announce_at(4)),
+            announce_at(4)
+        );
+        assert_eq!(merge_follow_up(announce_at(4), wait), idle_at(4));
+        assert_eq!(merge_follow_up(wait, announce_at(7)), idle_at(7));
+        assert_eq!(
+            merge_follow_up(announce_at(3), announce_at(9)),
+            announce_at(9)
+        );
+        assert_eq!(
+            merge_follow_up(announce_at(9), announce_at(2)),
+            announce_at(9)
+        );
+        // A non-announcing follow-up must not clear the idle publish or retarget
+        // the epoch, even if it carries a stale generation of its own.
+        assert_eq!(
+            merge_follow_up(
+                idle_at(5),
+                RefreshFollowUp {
+                    wait_for_end: false,
+                    announce_after: false,
+                    running_epoch: 99,
+                }
+            ),
+            idle_at(5)
+        );
+        assert_eq!(
+            merge_follow_up(idle_at(1), idle_at(6)),
+            idle_at(6),
+            "a newer end wins the epoch so the restarted turn can still go idle"
+        );
     }
 }

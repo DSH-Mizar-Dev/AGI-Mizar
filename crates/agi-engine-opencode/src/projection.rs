@@ -142,6 +142,14 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
                 ));
             }
             "assistant" => {
+                // A background task wakes the same turn with `synthetic` and then
+                // more assistant or shell messages. OpenCode emits another `idle`
+                // for that continuation, but it does not open a new user turn.
+                // Re-open the current turn so that later `idle` becomes a new
+                // `TurnEnd` instead of being dropped.
+                if turn > 0 && !turn_open {
+                    turn_open = true;
+                }
                 if turn > 0 {
                     let total = crate::mapping::tokens(message).total();
                     if total > 0 {
@@ -248,6 +256,9 @@ pub fn project(messages: &[Value], mode: SeqMode) -> Projection {
                 }
             }
             "shell" => {
+                if turn > 0 && !turn_open {
+                    turn_open = true;
+                }
                 let command = message
                     .get("command")
                     .and_then(Value::as_str)
@@ -818,5 +829,52 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("permission denied"));
+    }
+
+    #[test]
+    fn a_background_wake_reopens_the_same_turn_and_emits_a_second_end() {
+        let messages = vec![
+            user("msg_u1", 1000, "do the thing"),
+            assistant("msg_a1", 1010, "started", None),
+            idle("msg_i1", 1020),
+            json!({
+                "id": "msg_syn",
+                "type": "synthetic",
+                "time": { "created": 1030 },
+                "text": "background task finished",
+            }),
+            assistant(
+                "msg_a2",
+                1040,
+                "",
+                Some(tool("call_bg", "shell", "completed")),
+            ),
+            assistant("msg_a3", 1050, "the task finished", None),
+            idle("msg_i2", 1060),
+        ];
+        let projection = project(&messages, SeqMode::Timestamp);
+        assert_eq!(projection.turns, 1);
+        let ends: Vec<_> = projection
+            .records
+            .iter()
+            .filter(|record| record.record.kind == RecordKind::TurnEnd)
+            .collect();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[0].record.turn, Some(1));
+        assert_eq!(ends[1].record.turn, Some(1));
+        assert_eq!(ends[0].record.text.as_deref(), Some("completed"));
+        assert_eq!(ends[1].record.text.as_deref(), Some("completed"));
+        assert!(ends[1].record.seq > ends[0].record.seq);
+        let seqs: Vec<i64> = projection
+            .records
+            .iter()
+            .map(|record| record.record.seq)
+            .collect();
+        assert!(seqs.windows(2).all(|pair| pair[1] > pair[0]));
+        assert!(projection
+            .records
+            .iter()
+            .filter(|record| record.record.turn.is_some())
+            .all(|record| record.record.turn == Some(1)));
     }
 }
