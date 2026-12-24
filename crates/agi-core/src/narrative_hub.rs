@@ -45,6 +45,8 @@ struct SettleJob {
     session: SessionKey,
     input: NarratorInput,
     pending: bool,
+    /// Structural answer, when the event log already decides the turn.
+    gate_verdict: Option<agi_layout::State>,
 }
 
 /// One install's narrative machines and the channel the phone reads.
@@ -211,9 +213,10 @@ impl NarrativeHub {
             };
             let settle = (record.kind == RecordKind::TurnEnd).then(|| SettleJob {
                 session: session.clone(),
-                input: slot.machine.narrator_input(),
+                input: slot.machine.settle_input(facts),
                 pending: facts
                     .is_some_and(|facts| !facts.subagents.is_empty() || !facts.jobs.is_empty()),
+                gate_verdict: facts.and_then(agi_layout::gate),
             });
             let view = merged(session, slot);
             let provenance = slot.provenance.clone();
@@ -506,7 +509,8 @@ impl NarrativeHub {
                     None => return,
                 },
             };
-            hub.finish_turn(&job.session, settled.verdict, &settled.summary, job.pending);
+            let verdict = job.gate_verdict.unwrap_or(settled.verdict);
+            hub.finish_turn(&job.session, verdict, &settled.summary, job.pending);
         });
     }
 
@@ -1097,5 +1101,150 @@ mod tests {
         let stored = hub.store.load_snapshot(&session).unwrap();
         assert_eq!(stored.active_answer.unwrap().text, full);
         assert_eq!(stored.revision, 13);
+    }
+
+    fn plain(seq: i64, time: i64, kind: RecordKind, text: Option<&str>) -> Record {
+        record(seq, time, Some(1), kind, text)
+    }
+
+    fn failed_tool(seq: i64, time: i64, kind: RecordKind) -> Record {
+        Record {
+            tool: Some(ToolInfo {
+                call_id: "call-fail".to_string(),
+                name: "bash".to_string(),
+                arguments: Some(r#"{"command":"false"}"#.to_string()),
+                output: (kind == RecordKind::ToolResult)
+                    .then(|| r#"{"status":"error"}"#.to_string()),
+            }),
+            ..plain(seq, time, kind, None)
+        }
+    }
+
+    async fn wait_for_phase(
+        events: &mut broadcast::Receiver<NarrativeEvent>,
+        session: &SessionKey,
+        phase: NarrativePhase,
+    ) -> TurnNarrativeSegment {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let event = tokio::time::timeout(remaining, events.recv())
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let Some(NarrativeEvent::Update(update)) = event else {
+                continue;
+            };
+            if update.session_id == session.to_string() && update.segment.phase == phase {
+                return update.segment;
+            }
+        }
+        panic!("did not observe {phase:?} for {session}");
+    }
+
+    #[tokio::test]
+    async fn settle_input_and_the_structural_gate_override_a_done_narrator() {
+        let mut machine = NarrativeMachine::new("facts", agi_protocol::NarrativeLocale::Zh);
+        machine.on_record(&plain(1, 1_000, RecordKind::UserMessage, Some("修 CI")));
+        machine.on_record(&plain(
+            2,
+            1_100,
+            RecordKind::AssistantMessage,
+            Some("要我继续吗？」"),
+        ));
+        machine.on_record(&failed_tool(3, 1_200, RecordKind::ToolCall));
+        machine.on_record(&failed_tool(4, 1_300, RecordKind::ToolResult));
+        machine.on_interaction_requested(InteractionKind::Question, None);
+        assert!(machine.had_question_interaction());
+        assert_eq!(machine.failed_action_count(), 1);
+        assert!(machine.narrator_input().turn_facts.is_none());
+
+        let facts = agi_layout::Facts {
+            reason: "cancelled".into(),
+            tools: "ask_question".into(),
+            subagents: vec!["child".into()],
+            ..agi_layout::Facts::default()
+        };
+        let settled = machine.settle_input(Some(&facts));
+        assert_eq!(
+            settled.turn_facts.as_deref(),
+            Some(
+                "结束原因=aborted · 有最终回复=是 · 后台待续=是 · 工具失败=1 · 用过提问工具=是 · 结尾问句=是"
+            )
+        );
+        assert_eq!(
+            machine.settle_input(None).turn_facts.as_deref(),
+            Some(
+                "结束原因=completed · 有最终回复=是 · 后台待续=否 · 工具失败=1 · 用过提问工具=是 · 结尾问句=是"
+            )
+        );
+        machine.on_turn_settled(agi_layout::State::Done, Some("已完成"), false);
+        machine.on_record(&plain(5, 2_000, RecordKind::UserMessage, Some("下一问")));
+        assert!(!machine.had_question_interaction());
+        assert_eq!(machine.failed_action_count(), 0);
+        assert_eq!(
+            machine.settle_input(None).turn_facts.as_deref(),
+            Some(
+                "结束原因=completed · 有最终回复=否 · 后台待续=否 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否"
+            )
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NarrativeStore::new());
+        store.bind(dir.path().join("narratives"));
+        let hub = NarrativeHub::new(store);
+
+        let stalled = SessionKey::new(EngineId::Dsh, "stalled");
+        let user = plain(1, 1_000, RecordKind::UserMessage, Some("修 CI"));
+        let assistant = plain(2, 1_100, RecordKind::AssistantMessage, Some("已修好配置。"));
+        hub.on_record(&stalled, &user, None);
+        hub.on_record(&stalled, &assistant, None);
+        let error_facts = agi_layout::Facts {
+            reason: "error".into(),
+            reply_count: 1,
+            ..agi_layout::Facts::default()
+        };
+        assert_eq!(
+            agi_layout::gate(&error_facts),
+            Some(agi_layout::State::Stalled)
+        );
+        let mut mirror = NarrativeMachine::new("mirror", agi_protocol::NarrativeLocale::Zh);
+        mirror.on_record(&user);
+        mirror.on_record(&assistant);
+        let preview = mirror.settle_input(Some(&error_facts));
+        let ruled = RuleNarrator.settle_turn(&preview).await.unwrap();
+        assert_eq!(ruled.verdict, agi_layout::State::Done);
+        assert_eq!(ruled.summary, "已完成：修 CI");
+        let mut events = hub.subscribe();
+        hub.on_record(
+            &stalled,
+            &plain(3, 1_200, RecordKind::TurnEnd, Some("completed")),
+            Some(&error_facts),
+        );
+        let segment = wait_for_phase(&mut events, &stalled, NarrativePhase::Stalled).await;
+        assert_eq!(segment.summary.as_deref(), Some(ruled.summary.as_str()));
+
+        let waiting = SessionKey::new(EngineId::Dsh, "waiting");
+        hub.on_record(&waiting, &user, None);
+        hub.on_record(&waiting, &assistant, None);
+        let waiting_facts = agi_layout::Facts {
+            reason: "completed".into(),
+            reply_count: 1,
+            subagents: vec!["child".into()],
+            ..agi_layout::Facts::default()
+        };
+        assert_eq!(
+            agi_layout::gate(&waiting_facts),
+            Some(agi_layout::State::Waiting)
+        );
+        let mut events = hub.subscribe();
+        hub.on_record(
+            &waiting,
+            &plain(3, 1_200, RecordKind::TurnEnd, Some("completed")),
+            Some(&waiting_facts),
+        );
+        let segment = wait_for_phase(&mut events, &waiting, NarrativePhase::Running).await;
+        assert!(segment.ended_at.is_none());
+        assert!(segment.summary.is_none());
     }
 }

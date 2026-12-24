@@ -1178,7 +1178,7 @@ impl Core {
             return None;
         }
         let active = self.active_model()?;
-        if !active.supports("narrative.v2") {
+        if !(active.supports("narrative.v2.1") || active.supports("narrative.v2")) {
             return None;
         }
         match self.model_service.ensure_endpoint().await {

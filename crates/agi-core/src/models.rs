@@ -338,8 +338,9 @@ impl ModelService {
     /// A directory that does not exist is not an error: it is the machine that
     /// has not downloaded anything yet. `MIZAR_MODEL`, when it names an id,
     /// still wins. Otherwise the weights on disk decide: the fullest
-    /// `narrative.v2` model, then any `narrative.v2` model, then a legacy
-    /// file. A directory that has manifests and no weights keeps the old
+    /// `narrative.v2.1` model, then any `narrative.v2.1` model, then the same
+    /// two ranks for `narrative.v2`, then a legacy file. A directory that has
+    /// manifests and no weights keeps the old
     /// single-file answer, so a fixture that never shipped a `.gguf` still
     /// activates.
     pub fn open(dir: PathBuf) -> Arc<Self> {
@@ -1253,8 +1254,9 @@ fn is_lite_manifest(manifest: &ModelManifest) -> bool {
 
 /// The model a tier should run, or `None` when the directory is empty.
 ///
-/// Rank, best first: a `narrative.v2` model of the asked-for build, then any
-/// `narrative.v2` model, then anything installed (a v1 file still answers).
+/// Rank, best first: a `narrative.v2.1` model of the asked-for build, then any
+/// `narrative.v2.1` model, then the same two ranks for `narrative.v2`, then
+/// anything installed (a v1 file still answers).
 /// The same rank keeps the highest [`is_newer`] version, and a tie keeps the
 /// smaller id so two launches agree.
 fn pick_preferred(installed: &[ModelManifest], prefer_lite: bool) -> Option<ModelManifest> {
@@ -1277,13 +1279,23 @@ fn pick_preferred(installed: &[ModelManifest], prefer_lite: bool) -> Option<Mode
 }
 
 /// Lower is a better fit for `prefer_lite`.
+///
+/// 0/1 are `narrative.v2.1` (matching build, then any). 2/3 are `narrative.v2`.
+/// 4 is a legacy manifest.
 fn tier_rank(manifest: &ModelManifest, prefer_lite: bool) -> u8 {
-    if manifest.supports("narrative.v2") && is_lite_manifest(manifest) == prefer_lite {
+    let v21 = manifest.supports("narrative.v2.1");
+    let v2 = manifest.supports("narrative.v2");
+    let build = is_lite_manifest(manifest) == prefer_lite;
+    if v21 && build {
         0
-    } else if manifest.supports("narrative.v2") {
+    } else if v21 {
         1
-    } else {
+    } else if v2 && build {
         2
+    } else if v2 {
+        3
+    } else {
+        4
     }
 }
 
@@ -1665,6 +1677,59 @@ mod tests {
             release.url_for("v2", "m.gguf"),
             "https://github.com/a/b/releases/download/v2/m.gguf"
         );
+    }
+
+    #[test]
+    fn narrative_v2_1_outranks_narrative_v2_for_standard_and_lite() {
+        fn manifest(id: &str, capability: Option<&str>) -> ModelManifest {
+            let capabilities = match capability {
+                Some(tag) => format!(",\n  \"capabilities\": [\"{tag}\"]"),
+                None => String::new(),
+            };
+            ModelManifest::parse(&format!(
+                r#"{{
+  "id": "{id}",
+  "version": "2.0.0",
+  "backend": {{ "kind": "rule" }},
+  "labels": {{ "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }}{capabilities}
+}}"#
+            ))
+            .unwrap()
+        }
+
+        let standard_v21 = manifest("mizarllm-v21", Some("narrative.v2.1"));
+        let lite_v21 = manifest("mizarllm-lite-v21", Some("narrative.v2.1"));
+        let standard_v2 = manifest("mizarllm-v2", Some("narrative.v2"));
+        let lite_v2 = manifest("mizarllm-lite-v2", Some("narrative.v2"));
+        let legacy = manifest("mizarllm-v1", None);
+
+        assert_eq!(tier_rank(&standard_v21, false), 0);
+        assert_eq!(tier_rank(&lite_v21, false), 1);
+        assert_eq!(tier_rank(&standard_v2, false), 2);
+        assert_eq!(tier_rank(&lite_v2, false), 3);
+        assert_eq!(tier_rank(&legacy, false), 4);
+        assert_eq!(tier_rank(&lite_v21, true), 0);
+        assert_eq!(tier_rank(&standard_v21, true), 1);
+        assert_eq!(tier_rank(&lite_v2, true), 2);
+        assert_eq!(tier_rank(&standard_v2, true), 3);
+
+        let installed = [
+            legacy,
+            standard_v2.clone(),
+            lite_v2.clone(),
+            lite_v21.clone(),
+            standard_v21.clone(),
+        ];
+        assert_eq!(
+            pick_preferred(&installed, false).unwrap().id,
+            "mizarllm-v21"
+        );
+        assert_eq!(
+            pick_preferred(&installed, true).unwrap().id,
+            "mizarllm-lite-v21"
+        );
+        assert!(tier_rank(&standard_v21, false) < tier_rank(&standard_v2, false));
+        assert!(tier_rank(&lite_v21, true) < tier_rank(&lite_v2, true));
     }
 
     #[test]

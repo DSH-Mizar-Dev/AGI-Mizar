@@ -95,6 +95,9 @@ pub struct NarrativeMachine {
     /// Settlement said a subagent or background job is still out.
     force_pending: bool,
     interaction: Option<InteractionKind>,
+    /// The open segment has seen [`InteractionKind::Question`]. Cleared by
+    /// [`Self::open_segment`].
+    had_question: bool,
     calls: HashMap<String, Loc>,
     open_computer: Option<Loc>,
 }
@@ -123,6 +126,7 @@ impl NarrativeMachine {
             user_since_boundary: false,
             force_pending: false,
             interaction: None,
+            had_question: false,
             calls: HashMap::new(),
             open_computer: None,
         }
@@ -164,6 +168,33 @@ impl NarrativeMachine {
         }
     }
 
+    /// Whether the open segment has seen a question interaction.
+    pub fn had_question_interaction(&self) -> bool {
+        self.had_question
+    }
+
+    /// Failed micro-actions in the latest segment. A group counts its failed
+    /// children, not the rolled-up parent row.
+    pub fn failed_action_count(&self) -> usize {
+        self.segments
+            .last()
+            .map(|segment| count_failed_actions(&segment.items))
+            .unwrap_or(0)
+    }
+
+    /// [`Self::narrator_input`] plus the `narrative.v2.1` turn-facts line.
+    pub fn settle_input(&self, facts: Option<&crate::Facts>) -> crate::NarratorInput {
+        let mut input = self.narrator_input();
+        let turn_facts = crate::narrator::TurnFacts::from_runtime(
+            facts,
+            &input.recent_aside,
+            self.had_question_interaction(),
+            self.failed_action_count(),
+        );
+        input.turn_facts = Some(crate::narrator::format_turn_facts(self.locale, &turn_facts));
+        input
+    }
+
     /// Feed one engine record.
     pub fn on_record(&mut self, record: &Record) -> Vec<NarrativeEvent> {
         self.now = record.time;
@@ -189,6 +220,9 @@ impl NarrativeMachine {
     ) -> Vec<NarrativeEvent> {
         let idx = self.ensure_open(self.now, None);
         self.interaction = Some(kind);
+        if kind == InteractionKind::Question {
+            self.had_question = true;
+        }
         let phase = match kind {
             InteractionKind::Approval => NarrativePhase::WaitingApproval,
             InteractionKind::Question => NarrativePhase::WaitingUser,
@@ -1017,9 +1051,11 @@ impl NarrativeMachine {
     }
 
     fn truncate_aside(&mut self) {
+        // Same tail window as training `tail_clip(..., 1200)`.
+        const ASIDE_TAIL_CHARS: usize = 1200;
         let count = self.aside.chars().count();
-        if count > 800 {
-            self.aside = self.aside.chars().skip(count - 800).collect();
+        if count > ASIDE_TAIL_CHARS {
+            self.aside = self.aside.chars().skip(count - ASIDE_TAIL_CHARS).collect();
         }
     }
 
@@ -1034,6 +1070,7 @@ impl NarrativeMachine {
         self.last_answer_seqs.clear();
         self.last_answer_turn = None;
         self.aside.clear();
+        self.had_question = false;
         self.answer_finalized = false;
         self.active_answer = None;
         self.segments.push(TurnNarrativeSegment {
@@ -1440,6 +1477,19 @@ fn understanding(locale: NarrativeLocale) -> String {
         NarrativeLocale::Zh => "正在理解你的请求…".to_string(),
         NarrativeLocale::En => "Understanding your request…".to_string(),
     }
+}
+
+fn count_failed_actions(items: &[NarrativeAction]) -> usize {
+    items
+        .iter()
+        .map(|item| {
+            if item.children.is_empty() {
+                usize::from(item.status == NarrativeActionStatus::Failed)
+            } else {
+                count_failed_actions(&item.children)
+            }
+        })
+        .sum()
 }
 
 fn waiting_focus(locale: NarrativeLocale, kind: InteractionKind, detail: Option<&str>) -> String {

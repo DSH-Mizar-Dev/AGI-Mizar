@@ -148,9 +148,10 @@ impl NarratorPrefsStore {
     ///
     /// `local_sidecar_endpoint` is the base URL of a sidecar that is already
     /// answering. `local_model` is the currently active model manifest; a
-    /// local tier is only allowed to call it when the manifest advertises the
-    /// frozen `narrative.v2` prompt contract (legacy v1 manifests have empty
-    /// capabilities and fall back to the rule narrator). Cloud needs a
+    /// local tier is only allowed to call it when the manifest advertises
+    /// `narrative.v2.1` or the frozen `narrative.v2` prompt (legacy v1
+    /// manifests have empty capabilities and fall back to the rule narrator).
+    /// `narrative.v2.1` also receives the turn-facts line. Cloud needs a
     /// non-empty endpoint and model. Everything else is the rule narrator, and
     /// this function does not report why.
     pub fn build_narrator(
@@ -175,19 +176,21 @@ impl NarratorPrefsStore {
                 }
             }
             NarratorTier::Mizarllm | NarratorTier::MizarllmLite => {
-                let supports_v2 = local_model
-                    .map(|manifest| manifest.supports("narrative.v2"))
-                    .unwrap_or(false);
-                if supports_v2 {
+                let supports_prompt = local_model.is_some_and(|manifest| {
+                    manifest.supports("narrative.v2.1") || manifest.supports("narrative.v2")
+                });
+                if supports_prompt {
                     if let Some(endpoint) = local_sidecar_endpoint
                         .as_deref()
                         .map(str::trim)
                         .filter(|endpoint| !endpoint.is_empty())
                     {
-                        return Arc::new(OpenAiChatNarrator::local(
-                            endpoint,
-                            LOCAL_NARRATOR_TIMEOUT,
-                        ));
+                        let include_turn_facts =
+                            local_model.is_some_and(|manifest| manifest.supports("narrative.v2.1"));
+                        return Arc::new(
+                            OpenAiChatNarrator::local(endpoint, LOCAL_NARRATOR_TIMEOUT)
+                                .with_turn_facts(include_turn_facts),
+                        );
                     }
                 }
             }
@@ -509,6 +512,54 @@ mod tests {
             v2.gloss_command("git status --short", NarrativeLocale::Zh)
                 .await,
             None
+        );
+    }
+
+    fn v21_manifest() -> ModelManifest {
+        ModelManifest::parse(
+            r#"{
+                "id": "mizarllm-v21",
+                "version": "v2.1",
+                "backend": { "kind": "rule" },
+                "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 },
+                "capabilities": ["narrative.v2.1"]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_narrator_accepts_narrative_v2_and_v2_1_but_not_v1() {
+        let store = NarratorPrefsStore::new();
+        store
+            .update(NarratorTier::Mizarllm, None, None, None)
+            .unwrap();
+        let endpoint = Some("http://127.0.0.1:1".into());
+
+        let legacy = store.build_narrator(endpoint.clone(), Some(&v1_manifest()));
+        assert_eq!(
+            legacy
+                .gloss_command("git status --short", NarrativeLocale::Zh)
+                .await
+                .as_deref(),
+            Some("正在查看工作区状态"),
+            "v1 stays on the rule narrator"
+        );
+
+        let v2 = store.build_narrator(endpoint.clone(), Some(&v2_manifest()));
+        assert_eq!(
+            v2.gloss_command("git status --short", NarrativeLocale::Zh)
+                .await,
+            None,
+            "narrative.v2 activates the local narrator"
+        );
+
+        let v21 = store.build_narrator(endpoint, Some(&v21_manifest()));
+        assert_eq!(
+            v21.gloss_command("git status --short", NarrativeLocale::Zh)
+                .await,
+            None,
+            "narrative.v2.1 activates the local narrator"
         );
     }
 }

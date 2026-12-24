@@ -1,5 +1,5 @@
 {
-  "prompt_version": "narrator.v2",
+  "prompt_version": "narrator.v2.1",
   "fixtures": [
     {
       "id": "live_zh_basic",
@@ -335,6 +335,82 @@
       "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
       "user": "用户指令：继续等后台任务\n最近动作：已启动后台任务 job-1\n模型中途的话：子代理仍在运行，结果出来我会汇报。\n当前短句：正在等待后台任务",
       "assistant_text": "{\"state\":\"waiting\",\"summary\":\"已启动后台任务并仍在等待子代理回报\"}"
+    },
+    {
+      "id": "settle_zh_v21_done",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "修一下远端 CI 并跑测试",
+        "recent_actions": "已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1",
+        "recent_aside": "已定位模拟器版本不匹配，先去修配置。",
+        "phase_line": "正在修复 CI 配置",
+        "turn_facts": "结束原因=completed · 有最终回复=是 · 后台待续=否 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否"
+      },
+      "target": {
+        "state": "done",
+        "summary": "已修复 CI 配置并跑通测试"
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：修一下远端 CI 并跑测试\n最近动作：已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1\n模型中途的话：已定位模拟器版本不匹配，先去修配置。\n当前短句：正在修复 CI 配置\n轮次事实：结束原因=completed · 有最终回复=是 · 后台待续=否 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否",
+      "assistant_text": "{\"state\":\"done\",\"summary\":\"已修复 CI 配置并跑通测试\"}"
+    },
+    {
+      "id": "settle_zh_v21_waiting",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "继续等后台任务",
+        "recent_actions": "已启动后台任务 job-1",
+        "recent_aside": "子代理仍在运行，结果出来我会汇报。",
+        "phase_line": "正在等待后台任务",
+        "turn_facts": "结束原因=completed · 有最终回复=是 · 后台待续=是 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否"
+      },
+      "target": {
+        "state": "waiting",
+        "summary": "已启动后台任务并仍在等待子代理回报"
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：继续等后台任务\n最近动作：已启动后台任务 job-1\n模型中途的话：子代理仍在运行，结果出来我会汇报。\n当前短句：正在等待后台任务\n轮次事实：结束原因=completed · 有最终回复=是 · 后台待续=是 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否",
+      "assistant_text": "{\"state\":\"waiting\",\"summary\":\"已启动后台任务并仍在等待子代理回报\"}"
+    },
+    {
+      "id": "settle_en_v21_stalled",
+      "task": "settle_turn",
+      "locale": "en",
+      "input": {
+        "instruction": "Fix the remote CI and run the tests",
+        "recent_actions": "Edited ios-ci.yml +3 -1",
+        "recent_aside": "",
+        "phase_line": "Fixing the CI configuration",
+        "turn_facts": "end=aborted · final_reply=no · pending_bg=no · failed_tools=1 · asked_tool=no · ends_question=no"
+      },
+      "target": {
+        "state": "stalled",
+        "summary": "Stopped before the tests ran"
+      },
+      "system": "Reply with JSON only: {\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"one past-tense English sentence\"}. No thinking.",
+      "user": "User instruction: Fix the remote CI and run the tests\nRecent actions: Edited ios-ci.yml +3 -1\nAssistant aside: (empty)\nCurrent focus: Fixing the CI configuration\nTurn facts: end=aborted · final_reply=no · pending_bg=no · failed_tools=1 · asked_tool=no · ends_question=no",
+      "assistant_text": "{\"state\":\"stalled\",\"summary\":\"Stopped before the tests ran\"}"
+    },
+    {
+      "id": "settle_en_v21_needs_user",
+      "task": "settle_turn",
+      "locale": "en",
+      "input": {
+        "instruction": "Should I commit this?",
+        "recent_actions": "",
+        "recent_aside": "Want me to commit now?",
+        "phase_line": "Waiting for your answer",
+        "turn_facts": "end=completed · final_reply=yes · pending_bg=no · failed_tools=0 · asked_tool=yes · ends_question=yes"
+      },
+      "target": {
+        "state": "needs_user",
+        "summary": "Asked whether to commit"
+      },
+      "system": "Reply with JSON only: {\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"one past-tense English sentence\"}. No thinking.",
+      "user": "User instruction: Should I commit this?\nRecent actions: (empty)\nAssistant aside: Want me to commit now?\nCurrent focus: Waiting for your answer\nTurn facts: end=completed · final_reply=yes · pending_bg=no · failed_tools=0 · asked_tool=yes · ends_question=yes",
+      "assistant_text": "{\"state\":\"needs_user\",\"summary\":\"Asked whether to commit\"}"
     }
   ]
 }

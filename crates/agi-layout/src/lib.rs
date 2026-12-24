@@ -42,8 +42,8 @@ pub use model::{Backend, LabelMap, ManifestError, ManifestJudge, ModelManifest, 
 pub use narrative::{describe_command, CommandPhrase, NarrativeEvent, NarrativeMachine};
 pub use narrator::{
     chat_message_text, clean_narrator_line, focus_category, parse_settlement, FocusCategory,
-    FocusThrottle, Narrator, NarratorInput, OpenAiChatNarrator, RuleNarrator, TurnSettlement,
-    CLOUD_NARRATOR_TIMEOUT, LOCAL_NARRATOR_TIMEOUT,
+    FocusThrottle, Narrator, NarratorInput, OpenAiChatNarrator, RuleNarrator, TurnFacts,
+    TurnSettlement, CLOUD_NARRATOR_TIMEOUT, LOCAL_NARRATOR_TIMEOUT,
 };
 pub use states::{JournalEntry, StateMachine, JOURNAL_MAX_BYTES};
 
@@ -156,9 +156,11 @@ impl Facts {
         !self.subagents.is_empty() || !self.jobs.is_empty()
     }
 
-    fn asked_with_tool(&self) -> bool {
+    pub(crate) fn asked_with_tool(&self) -> bool {
         let lower = self.tools.to_ascii_lowercase();
-        lower.contains("ask_user") || lower.contains("askuserquestion")
+        lower.contains("ask_user")
+            || lower.contains("askuserquestion")
+            || lower.contains("ask_question")
     }
 
     /// The `本轮事实` line: facts the pipeline already knows, handed to the model

@@ -6,6 +6,7 @@
 //! or unreadable. [`FocusThrottle`] decides when a micro-action is worth a
 //! model call at all.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +34,116 @@ pub struct NarratorInput {
     /// The macro line currently on screen.
     pub phase_line: String,
     pub locale: NarrativeLocale,
+    /// `narrative.v2.1` settle facts. `None` keeps the frozen v2 user message.
+    /// Live focus never sends this line.
+    pub turn_facts: Option<String>,
+}
+
+/// Facts the settle prompt states instead of asking the model to infer them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFacts {
+    pub end_reason: String,
+    pub has_final_reply: bool,
+    pub pending_bg: bool,
+    pub failed_tools: usize,
+    pub asked_tool: bool,
+    pub ends_with_question: bool,
+}
+
+impl TurnFacts {
+    /// Build the settle facts from the structural record and the open segment.
+    pub fn from_runtime(
+        facts: Option<&crate::Facts>,
+        aside: &str,
+        had_question_interaction: bool,
+        seg_failed_tools: usize,
+    ) -> Self {
+        Self {
+            end_reason: normalize_end_reason(
+                facts
+                    .map(|item| item.reason.as_str())
+                    .unwrap_or("completed"),
+            )
+            .to_string(),
+            has_final_reply: !aside.trim().is_empty()
+                || facts.is_some_and(|item| item.reply_count > 0),
+            pending_bg: facts.is_some_and(|item| item.suspended()),
+            failed_tools: facts
+                .map(|item| item.failures.len().max(seg_failed_tools))
+                .unwrap_or(seg_failed_tools),
+            asked_tool: had_question_interaction
+                || facts.is_some_and(|item| item.asked_with_tool()),
+            ends_with_question: facts.is_some_and(|item| item.ends_with_question)
+                || text_ends_with_question(aside),
+        }
+    }
+}
+
+/// Map a turn-end reason onto the three settle labels.
+pub fn normalize_end_reason(reason: &str) -> &'static str {
+    match reason.trim().to_ascii_lowercase().as_str() {
+        "error" => "error",
+        "aborted" | "interrupted" | "cancelled" | "canceled" => "aborted",
+        _ => "completed",
+    }
+}
+
+/// Whether `text`, after trailing wrappers and whitespace, ends in `?` or `？`.
+pub fn text_ends_with_question(text: &str) -> bool {
+    const CLOSING: &[char] = &[
+        '"', '\'', '”', '’', '」', '』', '】', ')', '）', ']', '>', '*', '`',
+    ];
+    let mut rest = text.trim_end();
+    loop {
+        let mut chars = rest.chars();
+        let Some(last) = chars.next_back() else {
+            return false;
+        };
+        if CLOSING.contains(&last) {
+            rest = chars.as_str().trim_end();
+            continue;
+        }
+        return last == '?' || last == '？';
+    }
+}
+
+/// The `轮次事实` / `Turn facts` value. No trailing space.
+pub fn format_turn_facts(locale: NarrativeLocale, facts: &TurnFacts) -> String {
+    let end = normalize_end_reason(&facts.end_reason);
+    match locale {
+        NarrativeLocale::Zh => format!(
+            "结束原因={end} · 有最终回复={} · 后台待续={} · 工具失败={} · 用过提问工具={} · 结尾问句={}",
+            zh_yes(facts.has_final_reply),
+            zh_yes(facts.pending_bg),
+            facts.failed_tools,
+            zh_yes(facts.asked_tool),
+            zh_yes(facts.ends_with_question),
+        ),
+        NarrativeLocale::En => format!(
+            "end={end} · final_reply={} · pending_bg={} · failed_tools={} · asked_tool={} · ends_question={}",
+            en_yes(facts.has_final_reply),
+            en_yes(facts.pending_bg),
+            facts.failed_tools,
+            en_yes(facts.asked_tool),
+            en_yes(facts.ends_with_question),
+        ),
+    }
+}
+
+fn zh_yes(value: bool) -> &'static str {
+    if value {
+        "是"
+    } else {
+        "否"
+    }
+}
+
+fn en_yes(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
 }
 
 /// A past-tense close for one turn.
@@ -53,6 +164,7 @@ impl NarrativeMachine {
             recent_aside: parts.recent_aside,
             phase_line: parts.phase_line,
             locale: parts.locale,
+            turn_facts: None,
         }
     }
 }
@@ -105,6 +217,7 @@ pub struct OpenAiChatNarrator {
     model: String,
     api_key: Option<String>,
     client: reqwest::Client,
+    include_turn_facts: bool,
 }
 
 impl OpenAiChatNarrator {
@@ -124,22 +237,33 @@ impl OpenAiChatNarrator {
             model: model.into(),
             api_key,
             client,
+            include_turn_facts: false,
         }
     }
 
     /// Local Mizarllm or Mizarllm Lite. The sidecar ignores `model`.
+    ///
+    /// Turn facts stay off so a frozen `narrative.v2` model keeps its prompt.
     pub fn local(endpoint: impl Into<String>, timeout: Duration) -> Self {
-        Self::new(endpoint, "", None, timeout)
+        Self::new(endpoint, "", None, timeout).with_turn_facts(false)
     }
 
     /// Cloud tier. `api_key` may be empty when the endpoint does not require one.
+    ///
+    /// Cloud models receive the `narrative.v2.1` turn-facts line.
     pub fn cloud(
         endpoint: impl Into<String>,
         model: impl Into<String>,
         api_key: Option<String>,
         timeout: Duration,
     ) -> Self {
-        Self::new(endpoint, model, api_key, timeout)
+        Self::new(endpoint, model, api_key, timeout).with_turn_facts(true)
+    }
+
+    /// Choose whether [`Narrator::settle_turn`] may send [`NarratorInput::turn_facts`].
+    pub fn with_turn_facts(mut self, enabled: bool) -> Self {
+        self.include_turn_facts = enabled;
+        self
     }
 
     async fn complete(&self, system: &str, user: &str, max_tokens: u32) -> Option<String> {
@@ -164,8 +288,9 @@ impl OpenAiChatNarrator {
 #[async_trait]
 impl Narrator for OpenAiChatNarrator {
     async fn live_focus(&self, input: &NarratorInput) -> Option<String> {
+        let view = prompt_input(input, false);
         let text = self
-            .complete(focus_system(input.locale), &focus_user(input), 64)
+            .complete(focus_system(input.locale), &focus_user(&view), 64)
             .await?;
         clean_narrator_line(&text)
     }
@@ -182,10 +307,23 @@ impl Narrator for OpenAiChatNarrator {
     }
 
     async fn settle_turn(&self, input: &NarratorInput) -> Option<TurnSettlement> {
+        let view = prompt_input(input, self.include_turn_facts);
         let text = self
-            .complete(settle_system(input.locale), &focus_user(input), 96)
+            .complete(settle_system(input.locale), &focus_user(&view), 96)
             .await?;
         parse_settlement(&text)
+    }
+}
+
+/// Live focus always drops turn facts. Settle drops them unless the model
+/// advertised `narrative.v2.1`.
+fn prompt_input<'a>(input: &'a NarratorInput, include_turn_facts: bool) -> Cow<'a, NarratorInput> {
+    if include_turn_facts || input.turn_facts.is_none() {
+        Cow::Borrowed(input)
+    } else {
+        let mut stripped = input.clone();
+        stripped.turn_facts = None;
+        Cow::Owned(stripped)
     }
 }
 
@@ -447,7 +585,7 @@ fn settle_system(locale: NarrativeLocale) -> &'static str {
 }
 
 fn focus_user(input: &NarratorInput) -> String {
-    match input.locale {
+    let mut text = match input.locale {
         NarrativeLocale::Zh => format!(
             "用户指令：{}\n最近动作：{}\n模型中途的话：{}\n当前短句：{}",
             blank(&input.instruction, NarrativeLocale::Zh),
@@ -462,7 +600,26 @@ fn focus_user(input: &NarratorInput) -> String {
             blank(&input.recent_aside, NarrativeLocale::En),
             blank(&input.phase_line, NarrativeLocale::En),
         ),
+    };
+    if let Some(facts) = input
+        .turn_facts
+        .as_deref()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        text.push('\n');
+        match input.locale {
+            NarrativeLocale::Zh => {
+                text.push_str("轮次事实：");
+                text.push_str(facts);
+            }
+            NarrativeLocale::En => {
+                text.push_str("Turn facts: ");
+                text.push_str(facts);
+            }
+        }
     }
+    text
 }
 
 fn gloss_user(raw_cmd: &str, locale: NarrativeLocale) -> String {
@@ -734,6 +891,7 @@ mod tests {
             recent_aside: aside.into(),
             phase_line: String::new(),
             locale,
+            turn_facts: None,
         }
     }
 
@@ -946,9 +1104,9 @@ mod tests {
     fn frozen_prompt_parity_fixtures_match_rust_rendering() {
         let raw = include_str!("../tests/fixtures/prompt_parity_fixtures.json");
         let doc: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(doc["prompt_version"], "narrator.v2");
+        assert_eq!(doc["prompt_version"], "narrator.v2.1");
         let fixtures = doc["fixtures"].as_array().unwrap();
-        assert_eq!(fixtures.len(), 20);
+        assert_eq!(fixtures.len(), 24);
         for f in fixtures {
             let id = f["id"].as_str().unwrap();
             let task = f["task"].as_str().unwrap();
@@ -978,6 +1136,7 @@ mod tests {
                     recent_aside: inp["recent_aside"].as_str().unwrap_or("").to_string(),
                     phase_line: inp["phase_line"].as_str().unwrap_or("").to_string(),
                     locale,
+                    turn_facts: inp["turn_facts"].as_str().map(str::to_string),
                 })
             };
             assert_eq!(user, f["user"].as_str().unwrap(), "user mismatch in {id}");
@@ -995,5 +1154,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn user_record(seq: i64, text: &str) -> agi_protocol::Record {
+        agi_protocol::Record {
+            seq,
+            time: seq * 1_000,
+            turn: Some(1),
+            step: None,
+            kind: agi_protocol::RecordKind::UserMessage,
+            text: Some(text.to_string()),
+            tool: None,
+        }
+    }
+
+    fn assistant_record(seq: i64, text: &str) -> agi_protocol::Record {
+        agi_protocol::Record {
+            seq,
+            time: seq * 1_000,
+            turn: Some(1),
+            step: None,
+            kind: agi_protocol::RecordKind::AssistantMessage,
+            text: Some(text.to_string()),
+            tool: None,
+        }
+    }
+
+    #[test]
+    fn turn_facts_match_v21_and_legacy_prompts_stay_byte_identical() {
+        assert_eq!(normalize_end_reason(" Error "), "error");
+        assert_eq!(normalize_end_reason("Interrupted"), "aborted");
+        assert_eq!(normalize_end_reason("cancelled"), "aborted");
+        assert_eq!(normalize_end_reason("Canceled"), "aborted");
+        for reason in ["completed", "", "open", "unknown", "failed"] {
+            assert_eq!(normalize_end_reason(reason), "completed", "{reason}");
+        }
+
+        assert!(text_ends_with_question("要我继续吗？"));
+        assert!(text_ends_with_question("continue? ）\""));
+        assert!(text_ends_with_question("  really? 】 "));
+        assert!(text_ends_with_question("ok?`"));
+        assert!(!text_ends_with_question("done."));
+        assert!(!text_ends_with_question("   "));
+
+        let zh_done = TurnFacts {
+            end_reason: "completed".into(),
+            has_final_reply: true,
+            pending_bg: false,
+            failed_tools: 0,
+            asked_tool: false,
+            ends_with_question: false,
+        };
+        assert_eq!(
+            format_turn_facts(NarrativeLocale::Zh, &zh_done),
+            "结束原因=completed · 有最终回复=是 · 后台待续=否 · 工具失败=0 · 用过提问工具=否 · 结尾问句=否"
+        );
+        let en_aborted = TurnFacts {
+            end_reason: "Interrupted".into(),
+            has_final_reply: false,
+            pending_bg: false,
+            failed_tools: 1,
+            asked_tool: false,
+            ends_with_question: false,
+        };
+        let en_line = format_turn_facts(NarrativeLocale::En, &en_aborted);
+        assert_eq!(
+            en_line,
+            "end=aborted · final_reply=no · pending_bg=no · failed_tools=1 · asked_tool=no · ends_question=no"
+        );
+        assert!(!en_line.ends_with(' '));
+
+        let asked = crate::Facts {
+            tools: "Ask_Question".into(),
+            reason: "completed".into(),
+            ..crate::Facts::default()
+        };
+        assert!(TurnFacts::from_runtime(Some(&asked), "", false, 0).asked_tool);
+        let counted = crate::Facts {
+            reason: "error".into(),
+            reply_count: 2,
+            failures: vec!["bash".into()],
+            ..crate::Facts::default()
+        };
+        let from_counts = TurnFacts::from_runtime(Some(&counted), "  ", false, 3);
+        assert!(from_counts.has_final_reply);
+        assert_eq!(from_counts.end_reason, "error");
+        assert_eq!(from_counts.failed_tools, 3);
+        assert_eq!(
+            TurnFacts::from_runtime(
+                Some(&crate::Facts {
+                    failures: vec!["a".into(), "b".into()],
+                    ..crate::Facts::default()
+                }),
+                "",
+                false,
+                1,
+            )
+            .failed_tools,
+            2
+        );
+
+        let mut with_facts = input(NarrativeLocale::Zh, "修 CI", "", "已修好。");
+        with_facts.turn_facts = Some(format_turn_facts(NarrativeLocale::Zh, &zh_done));
+        let bare = input(NarrativeLocale::Zh, "修 CI", "", "已修好。");
+        assert!(focus_user(&with_facts).ends_with(&format!(
+            "\n轮次事实：{}",
+            with_facts.turn_facts.as_deref().unwrap()
+        )));
+        assert_eq!(
+            focus_user(&prompt_input(&with_facts, false)),
+            focus_user(&bare)
+        );
+        assert!(focus_user(&prompt_input(&with_facts, true)).contains("轮次事实："));
+        with_facts.turn_facts = Some("   ".into());
+        assert_eq!(focus_user(&with_facts), focus_user(&bare));
+        assert_eq!(rule_verdict(&with_facts), rule_verdict(&bare));
+        assert_eq!(rule_summary(&with_facts), rule_summary(&bare));
+
+        let mut machine = NarrativeMachine::new("aside", NarrativeLocale::Zh);
+        machine.on_record(&user_record(1, "修 CI"));
+        for seq in 2..10 {
+            let mut text = "甲".repeat(200);
+            text.push_str(&format!("{seq:04}"));
+            machine.on_record(&assistant_record(seq, &text));
+        }
+        let aside = machine.narrator_input().recent_aside;
+        assert!(aside.chars().count() > 800, "{}", aside.chars().count());
+        assert!(aside.chars().count() <= 1200, "{}", aside.chars().count());
+        assert!(aside.contains("0009"), "{aside}");
+        assert!(machine.narrator_input().turn_facts.is_none());
     }
 }
