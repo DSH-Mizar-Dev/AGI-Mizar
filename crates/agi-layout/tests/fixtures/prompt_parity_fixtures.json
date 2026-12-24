@@ -1,0 +1,340 @@
+{
+  "prompt_version": "narrator.v2",
+  "fixtures": [
+    {
+      "id": "live_zh_basic",
+      "task": "live_focus",
+      "locale": "zh",
+      "input": {
+        "instruction": "修一下远端 CI 并跑测试",
+        "recent_actions": "已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1",
+        "recent_aside": "已定位模拟器版本不匹配，先去修配置。",
+        "phase_line": "正在修复 CI 配置"
+      },
+      "target": {
+        "focus": "正在修复 CI 配置并验证测试"
+      },
+      "system": "你是会话叙事判官。只用一句自然中文写当前正在攻克的目的，进行时。不要引号，不要复述最后一条微动作，不要思考过程。",
+      "user": "用户指令：修一下远端 CI 并跑测试\n最近动作：已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1\n模型中途的话：已定位模拟器版本不匹配，先去修配置。\n当前短句：正在修复 CI 配置",
+      "assistant_text": "正在修复 CI 配置并验证测试"
+    },
+    {
+      "id": "live_en_basic",
+      "task": "live_focus",
+      "locale": "en",
+      "input": {
+        "instruction": "Fix the remote CI and run the tests",
+        "recent_actions": "Analyzed pre-merge.sh\nEdited ios-ci.yml +3 -1",
+        "recent_aside": "Found the simulator version mismatch; fixing the config first.",
+        "phase_line": "Fixing the CI configuration"
+      },
+      "target": {
+        "focus": "Fixing the CI configuration and verifying tests"
+      },
+      "system": "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.",
+      "user": "User instruction: Fix the remote CI and run the tests\nRecent actions: Analyzed pre-merge.sh\nEdited ios-ci.yml +3 -1\nAssistant aside: Found the simulator version mismatch; fixing the config first.\nCurrent focus: Fixing the CI configuration",
+      "assistant_text": "Fixing the CI configuration and verifying tests"
+    },
+    {
+      "id": "settle_zh_basic",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "修一下远端 CI 并跑测试",
+        "recent_actions": "已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1",
+        "recent_aside": "已定位模拟器版本不匹配，先去修配置。",
+        "phase_line": "正在修复 CI 配置"
+      },
+      "target": {
+        "state": "done",
+        "summary": "已修复 CI 配置并跑通测试"
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：修一下远端 CI 并跑测试\n最近动作：已分析 pre-merge.sh\n已修改 ios-ci.yml +3 -1\n模型中途的话：已定位模拟器版本不匹配，先去修配置。\n当前短句：正在修复 CI 配置",
+      "assistant_text": "{\"state\":\"done\",\"summary\":\"已修复 CI 配置并跑通测试\"}"
+    },
+    {
+      "id": "settle_en_basic",
+      "task": "settle_turn",
+      "locale": "en",
+      "input": {
+        "instruction": "Fix the remote CI and run the tests",
+        "recent_actions": "Analyzed pre-merge.sh\nEdited ios-ci.yml +3 -1",
+        "recent_aside": "Found the simulator version mismatch; fixing the config first.",
+        "phase_line": "Fixing the CI configuration"
+      },
+      "target": {
+        "state": "stalled",
+        "summary": "Stopped after editing the config without running tests"
+      },
+      "system": "Reply with JSON only: {\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"one past-tense English sentence\"}. No thinking.",
+      "user": "User instruction: Fix the remote CI and run the tests\nRecent actions: Analyzed pre-merge.sh\nEdited ios-ci.yml +3 -1\nAssistant aside: Found the simulator version mismatch; fixing the config first.\nCurrent focus: Fixing the CI configuration",
+      "assistant_text": "{\"state\":\"stalled\",\"summary\":\"Stopped after editing the config without running tests\"}"
+    },
+    {
+      "id": "gloss_zh_basic",
+      "task": "gloss_command",
+      "locale": "zh",
+      "input": {
+        "raw_cmd": "git diff --stat && npm test"
+      },
+      "target": {
+        "phrase": "正在检查改动并运行测试"
+      },
+      "system": "把命令改写成一句简短中文，不要引号，不要解释。",
+      "user": "命令：git diff --stat && npm test\n用一句中文说它在做什么。",
+      "assistant_text": "正在检查改动并运行测试"
+    },
+    {
+      "id": "gloss_en_basic",
+      "task": "gloss_command",
+      "locale": "en",
+      "input": {
+        "raw_cmd": "git diff --stat && npm test"
+      },
+      "target": {
+        "phrase": "Checking changes and running tests"
+      },
+      "system": "Rewrite the command as one short English phrase. No quotes.",
+      "user": "Command: git diff --stat && npm test\nSay what it does in one English phrase.",
+      "assistant_text": "Checking changes and running tests"
+    },
+    {
+      "id": "live_zh_empty_tail",
+      "task": "live_focus",
+      "locale": "zh",
+      "input": {
+        "instruction": "继续",
+        "recent_actions": "",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "focus": "正在继续处理相关任务"
+      },
+      "system": "你是会话叙事判官。只用一句自然中文写当前正在攻克的目的，进行时。不要引号，不要复述最后一条微动作，不要思考过程。",
+      "user": "用户指令：继续\n最近动作：（空）\n模型中途的话：（空）\n当前短句：（空）",
+      "assistant_text": "正在继续处理相关任务"
+    },
+    {
+      "id": "live_en_empty_tail",
+      "task": "live_focus",
+      "locale": "en",
+      "input": {
+        "instruction": "Continue",
+        "recent_actions": "",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "focus": "Continuing the requested work"
+      },
+      "system": "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.",
+      "user": "User instruction: Continue\nRecent actions: (empty)\nAssistant aside: (empty)\nCurrent focus: (empty)",
+      "assistant_text": "Continuing the requested work"
+    },
+    {
+      "id": "settle_zh_empty_aside",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "检查一下",
+        "recent_actions": "已读取 a.rs",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "state": "done",
+        "summary": "已读取并检查 a.rs"
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：检查一下\n最近动作：已读取 a.rs\n模型中途的话：（空）\n当前短句：（空）",
+      "assistant_text": "{\"state\":\"done\",\"summary\":\"已读取并检查 a.rs\"}"
+    },
+    {
+      "id": "settle_en_empty_aside",
+      "task": "settle_turn",
+      "locale": "en",
+      "input": {
+        "instruction": "Inspect it",
+        "recent_actions": "Read a.rs",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "state": "needs_user",
+        "summary": "Inspected a.rs and stopped to await your decision"
+      },
+      "system": "Reply with JSON only: {\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"one past-tense English sentence\"}. No thinking.",
+      "user": "User instruction: Inspect it\nRecent actions: Read a.rs\nAssistant aside: (empty)\nCurrent focus: (empty)",
+      "assistant_text": "{\"state\":\"needs_user\",\"summary\":\"Inspected a.rs and stopped to await your decision\"}"
+    },
+    {
+      "id": "live_zh_empty_all",
+      "task": "live_focus",
+      "locale": "zh",
+      "input": {
+        "instruction": "",
+        "recent_actions": "",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "focus": "正在理解你的请求"
+      },
+      "system": "你是会话叙事判官。只用一句自然中文写当前正在攻克的目的，进行时。不要引号，不要复述最后一条微动作，不要思考过程。",
+      "user": "用户指令：（空）\n最近动作：（空）\n模型中途的话：（空）\n当前短句：（空）",
+      "assistant_text": "正在理解你的请求"
+    },
+    {
+      "id": "live_en_empty_all",
+      "task": "live_focus",
+      "locale": "en",
+      "input": {
+        "instruction": "",
+        "recent_actions": "",
+        "recent_aside": "",
+        "phase_line": ""
+      },
+      "target": {
+        "focus": "Understanding your request"
+      },
+      "system": "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.",
+      "user": "User instruction: (empty)\nRecent actions: (empty)\nAssistant aside: (empty)\nCurrent focus: (empty)",
+      "assistant_text": "Understanding your request"
+    },
+    {
+      "id": "settle_zh_whitespace",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "  做完了吗  ",
+        "recent_actions": "  已运行测试  ",
+        "recent_aside": "  全部通过。  ",
+        "phase_line": " 正在验证 "
+      },
+      "target": {
+        "state": "done",
+        "summary": " 已运行测试并通过 "
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：做完了吗\n最近动作：已运行测试\n模型中途的话：全部通过。\n当前短句：正在验证",
+      "assistant_text": "{\"state\":\"done\",\"summary\":\"已运行测试并通过\"}"
+    },
+    {
+      "id": "settle_en_whitespace",
+      "task": "settle_turn",
+      "locale": "en",
+      "input": {
+        "instruction": "  Done?  ",
+        "recent_actions": "  Ran tests  ",
+        "recent_aside": " All passed. ",
+        "phase_line": " Verifying "
+      },
+      "target": {
+        "state": "done",
+        "summary": " Ran tests and all passed "
+      },
+      "system": "Reply with JSON only: {\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"one past-tense English sentence\"}. No thinking.",
+      "user": "User instruction: Done?\nRecent actions: Ran tests\nAssistant aside: All passed.\nCurrent focus: Verifying",
+      "assistant_text": "{\"state\":\"done\",\"summary\":\"Ran tests and all passed\"}"
+    },
+    {
+      "id": "live_zh_multiline",
+      "task": "live_focus",
+      "locale": "zh",
+      "input": {
+        "instruction": "第1步：读楼\n第2步：修复",
+        "recent_actions": "已读取 A\n已修改 B",
+        "recent_aside": "“先看日志”",
+        "phase_line": "正在排查"
+      },
+      "target": {
+        "focus": "正在按步骤排查并修复"
+      },
+      "system": "你是会话叙事判官。只用一句自然中文写当前正在攻克的目的，进行时。不要引号，不要复述最后一条微动作，不要思考过程。",
+      "user": "用户指令：第1步：读楼\n第2步：修复\n最近动作：已读取 A\n已修改 B\n模型中途的话：“先看日志”\n当前短句：正在排查",
+      "assistant_text": "正在按步骤排查并修复"
+    },
+    {
+      "id": "live_en_multiline",
+      "task": "live_focus",
+      "locale": "en",
+      "input": {
+        "instruction": "Step 1: read\nStep 2: fix",
+        "recent_actions": "Read A\nEdited B",
+        "recent_aside": "Check logs first.",
+        "phase_line": "Investigating"
+      },
+      "target": {
+        "focus": "Investigating and fixing step by step"
+      },
+      "system": "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.",
+      "user": "User instruction: Step 1: read\nStep 2: fix\nRecent actions: Read A\nEdited B\nAssistant aside: Check logs first.\nCurrent focus: Investigating",
+      "assistant_text": "Investigating and fixing step by step"
+    },
+    {
+      "id": "gloss_zh_pipe",
+      "task": "gloss_command",
+      "locale": "zh",
+      "input": {
+        "raw_cmd": "cat a.log | rg error && tail -50 b.log"
+      },
+      "target": {
+        "phrase": "正在筛选错误日志并查看末尾"
+      },
+      "system": "把命令改写成一句简短中文，不要引号，不要解释。",
+      "user": "命令：cat a.log | rg error && tail -50 b.log\n用一句中文说它在做什么。",
+      "assistant_text": "正在筛选错误日志并查看末尾"
+    },
+    {
+      "id": "gloss_en_pipe",
+      "task": "gloss_command",
+      "locale": "en",
+      "input": {
+        "raw_cmd": "cat a.log | rg error && tail -50 b.log"
+      },
+      "target": {
+        "phrase": "Filtering error logs and viewing the tail"
+      },
+      "system": "Rewrite the command as one short English phrase. No quotes.",
+      "user": "Command: cat a.log | rg error && tail -50 b.log\nSay what it does in one English phrase.",
+      "assistant_text": "Filtering error logs and viewing the tail"
+    },
+    {
+      "id": "live_en_remote",
+      "task": "live_focus",
+      "locale": "en",
+      "input": {
+        "instruction": "Delegate the build to the remote host",
+        "recent_actions": "Used AGI Mizar Remote: remote_send",
+        "recent_aside": "Waiting for the remote build to start.",
+        "phase_line": "Using AGI Mizar Remote"
+      },
+      "target": {
+        "focus": "Delegating the remote build via AGI Mizar Remote"
+      },
+      "system": "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.",
+      "user": "User instruction: Delegate the build to the remote host\nRecent actions: Used AGI Mizar Remote: remote_send\nAssistant aside: Waiting for the remote build to start.\nCurrent focus: Using AGI Mizar Remote",
+      "assistant_text": "Delegating the remote build via AGI Mizar Remote"
+    },
+    {
+      "id": "settle_zh_waiting",
+      "task": "settle_turn",
+      "locale": "zh",
+      "input": {
+        "instruction": "继续等后台任务",
+        "recent_actions": "已启动后台任务 job-1",
+        "recent_aside": "子代理仍在运行，结果出来我会汇报。",
+        "phase_line": "正在等待后台任务"
+      },
+      "target": {
+        "state": "waiting",
+        "summary": "已启动后台任务并仍在等待子代理回报"
+      },
+      "system": "只输出 JSON：{\"state\":\"done|needs_user|stalled|waiting\",\"summary\":\"一句过去时中文\"}。不要思考过程。",
+      "user": "用户指令：继续等后台任务\n最近动作：已启动后台任务 job-1\n模型中途的话：子代理仍在运行，结果出来我会汇报。\n当前短句：正在等待后台任务",
+      "assistant_text": "{\"state\":\"waiting\",\"summary\":\"已启动后台任务并仍在等待子代理回报\"}"
+    }
+  ]
+}

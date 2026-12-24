@@ -54,6 +54,11 @@ const RUNTIME_DOTS: Record<ModelRuntime['state'], 'on' | 'off' | 'warn'> = {
   failed: 'off',
 }
 
+function formatModelLabel(model: { id: string; version: string }): string {
+  const name = model.id.toLowerCase().includes('lite') ? 'Mizarllm Lite' : 'Mizarllm'
+  return `${name} ${formatModelVersion(model.version)}`
+}
+
 /**
  * The narrative judge, then the local model it can run.
  *
@@ -214,7 +219,7 @@ export function ApprovalModelTab({
           title="模型"
           trailing={
             <ListValue selectable>
-              {active === null ? '未安装' : `Mizarllm ${formatModelVersion(active.version)}`}
+              {active === null ? '未安装' : formatModelLabel(active)}
             </ListValue>
           }
         />

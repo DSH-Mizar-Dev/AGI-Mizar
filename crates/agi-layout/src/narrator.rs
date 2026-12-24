@@ -175,13 +175,9 @@ impl Narrator for OpenAiChatNarrator {
         if raw_cmd.is_empty() {
             return None;
         }
-        let user = match locale {
-            NarrativeLocale::Zh => format!("命令：{raw_cmd}\n用一句中文说它在做什么。"),
-            NarrativeLocale::En => {
-                format!("Command: {raw_cmd}\nSay what it does in one English phrase.")
-            }
-        };
-        let text = self.complete(gloss_system(locale), &user, 48).await?;
+        let text = self
+            .complete(gloss_system(locale), &gloss_user(raw_cmd, locale), 48)
+            .await?;
         clean_narrator_line(&text)
     }
 
@@ -451,19 +447,40 @@ fn settle_system(locale: NarrativeLocale) -> &'static str {
 }
 
 fn focus_user(input: &NarratorInput) -> String {
-    format!(
-        "用户指令：{}\n最近动作：{}\n模型中途的话：{}\n当前短句：{}",
-        blank(&input.instruction),
-        blank(&input.recent_actions),
-        blank(&input.recent_aside),
-        blank(&input.phase_line),
-    )
+    match input.locale {
+        NarrativeLocale::Zh => format!(
+            "用户指令：{}\n最近动作：{}\n模型中途的话：{}\n当前短句：{}",
+            blank(&input.instruction, NarrativeLocale::Zh),
+            blank(&input.recent_actions, NarrativeLocale::Zh),
+            blank(&input.recent_aside, NarrativeLocale::Zh),
+            blank(&input.phase_line, NarrativeLocale::Zh),
+        ),
+        NarrativeLocale::En => format!(
+            "User instruction: {}\nRecent actions: {}\nAssistant aside: {}\nCurrent focus: {}",
+            blank(&input.instruction, NarrativeLocale::En),
+            blank(&input.recent_actions, NarrativeLocale::En),
+            blank(&input.recent_aside, NarrativeLocale::En),
+            blank(&input.phase_line, NarrativeLocale::En),
+        ),
+    }
 }
 
-fn blank(text: &str) -> &str {
+fn gloss_user(raw_cmd: &str, locale: NarrativeLocale) -> String {
+    match locale {
+        NarrativeLocale::Zh => format!("命令：{raw_cmd}\n用一句中文说它在做什么。"),
+        NarrativeLocale::En => {
+            format!("Command: {raw_cmd}\nSay what it does in one English phrase.")
+        }
+    }
+}
+
+fn blank(text: &str, locale: NarrativeLocale) -> &str {
     let text = text.trim();
     if text.is_empty() {
-        "（空）"
+        match locale {
+            NarrativeLocale::Zh => "（空）",
+            NarrativeLocale::En => "(empty)",
+        }
     } else {
         text
     }
@@ -535,13 +552,36 @@ pub fn clean_narrator_line(raw: &str) -> Option<String> {
     line = strip_wrapping_quotes(line);
     line = strip_label(line.trim());
     line = strip_wrapping_quotes(line.trim());
+    if is_bare_verdict_or_json(line) {
+        return None;
+    }
     let sentence = first_sentence(line.trim());
     let sentence = sentence.trim();
-    if sentence.is_empty() || sentence.contains("<think") || sentence.contains("redacted_thinking")
+    if sentence.is_empty()
+        || sentence.contains("<think")
+        || sentence.contains("redacted_thinking")
+        || is_bare_verdict_or_json(sentence)
     {
         return None;
     }
     Some(sentence.to_string())
+}
+
+/// Reject control/classification leakage in a focus or gloss line.
+///
+/// A narrator focus/phrase must be a natural sentence; a bare four-way verdict
+/// (`done`, `needs_user`, `stalled`, `waiting`) or a raw JSON object/array is
+/// the model emitting its class/settlement format into the wrong field.
+fn is_bare_verdict_or_json(sentence: &str) -> bool {
+    let trimmed = sentence.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "done" | "needs_user" | "stalled" | "waiting"
+    ) {
+        return true;
+    }
+    trimmed.starts_with('{') || trimmed.starts_with('[')
 }
 
 /// Read `{"state","summary"}` out of a model reply, thinking wrapper included.
@@ -854,5 +894,106 @@ mod tests {
         assert_eq!(input.locale, NarrativeLocale::Zh);
         assert_eq!(input.phase_line, "正在理解你的请求…");
         assert!(input.recent_actions.is_empty());
+    }
+    #[test]
+    fn english_focus_prompt_uses_english_field_labels_and_empty_marker() {
+        let en = input(
+            NarrativeLocale::En,
+            "fix the CI config",
+            "Edited AppModel.swift",
+            "checking logs next",
+        );
+        assert_eq!(focus_system(NarrativeLocale::En), "Write one short present-tense English sentence about the current goal. No quotes, no thinking, and do not repeat the last micro-action.");
+        assert_eq!(
+            focus_user(&en),
+            "User instruction: fix the CI config\nRecent actions: Edited AppModel.swift\nAssistant aside: checking logs next\nCurrent focus: (empty)"
+        );
+        let empty = input(NarrativeLocale::En, "", "", "");
+        assert_eq!(
+            focus_user(&empty),
+            "User instruction: (empty)\nRecent actions: (empty)\nAssistant aside: (empty)\nCurrent focus: (empty)"
+        );
+        let zh = input(NarrativeLocale::Zh, "修 CI", "", "");
+        assert_eq!(
+            focus_user(&zh),
+            "用户指令：修 CI\n最近动作：（空）\n模型中途的话：（空）\n当前短句：（空）"
+        );
+    }
+
+    #[test]
+    fn clean_narrator_line_rejects_bare_verdicts_and_raw_json() {
+        for raw in [
+            "done",
+            "\"stalled\"",
+            "  needs_user  ",
+            "waiting",
+            "{\"state\":\"done\",\"summary\":\"已修复\"}",
+            "[\"done\"]",
+        ] {
+            assert_eq!(clean_narrator_line(raw), None, "must reject {raw:?}");
+        }
+        assert_eq!(
+            clean_narrator_line("正在修复 CI 配置").as_deref(),
+            Some("正在修复 CI 配置")
+        );
+        assert_eq!(
+            clean_narrator_line("Investigating the CI failure.").as_deref(),
+            Some("Investigating the CI failure.")
+        );
+    }
+
+    #[test]
+    fn frozen_prompt_parity_fixtures_match_rust_rendering() {
+        let raw = include_str!("../tests/fixtures/prompt_parity_fixtures.json");
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(doc["prompt_version"], "narrator.v2");
+        let fixtures = doc["fixtures"].as_array().unwrap();
+        assert_eq!(fixtures.len(), 20);
+        for f in fixtures {
+            let id = f["id"].as_str().unwrap();
+            let task = f["task"].as_str().unwrap();
+            let locale = match f["locale"].as_str().unwrap() {
+                "zh" => NarrativeLocale::Zh,
+                "en" => NarrativeLocale::En,
+                other => panic!("bad locale {other}"),
+            };
+            let inp = &f["input"];
+            let system = match task {
+                "live_focus" => focus_system(locale),
+                "gloss_command" => gloss_system(locale),
+                "settle_turn" => settle_system(locale),
+                other => panic!("bad task {other}"),
+            };
+            assert_eq!(
+                system,
+                f["system"].as_str().unwrap(),
+                "system mismatch in {id}"
+            );
+            let user = if task == "gloss_command" {
+                gloss_user(inp["raw_cmd"].as_str().unwrap_or(""), locale)
+            } else {
+                focus_user(&NarratorInput {
+                    instruction: inp["instruction"].as_str().unwrap_or("").to_string(),
+                    recent_actions: inp["recent_actions"].as_str().unwrap_or("").to_string(),
+                    recent_aside: inp["recent_aside"].as_str().unwrap_or("").to_string(),
+                    phase_line: inp["phase_line"].as_str().unwrap_or("").to_string(),
+                    locale,
+                })
+            };
+            assert_eq!(user, f["user"].as_str().unwrap(), "user mismatch in {id}");
+            let assistant = f["assistant_text"].as_str().unwrap();
+            if task == "settle_turn" {
+                let parsed = parse_settlement(assistant).expect("settle fixture must parse");
+                let target = &f["target"];
+                assert_eq!(parsed.verdict.as_str(), target["state"].as_str().unwrap());
+                assert_eq!(parsed.summary, target["summary"].as_str().unwrap().trim());
+            } else {
+                assert_eq!(
+                    clean_narrator_line(assistant).as_deref(),
+                    Some(assistant.trim()),
+                    "target mismatch in {id}"
+                );
+            }
+        }
     }
 }

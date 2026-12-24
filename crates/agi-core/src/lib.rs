@@ -788,11 +788,27 @@ impl Core {
     }
 
     pub fn new(engines: Vec<Arc<dyn Engine>>) -> Arc<Self> {
+        Self::build(engines, ModelService::open(models_dir()))
+    }
+
+    /// A kernel whose models live in a directory the test just built.
+    ///
+    /// `MIZAR_MODEL_DIR` is process-wide, and these tests run in parallel.
+    /// Pointing the service at a private directory is how two tests install
+    /// different weights without racing.
+    #[cfg(test)]
+    fn with_model_service(
+        engines: Vec<Arc<dyn Engine>>,
+        model_service: Arc<ModelService>,
+    ) -> Arc<Self> {
+        Self::build(engines, model_service)
+    }
+
+    fn build(engines: Vec<Arc<dyn Engine>>, model_service: Arc<ModelService>) -> Arc<Self> {
         let (events, _) = broadcast::channel(EVENT_BUFFER);
         let (frame_tx, _) = broadcast::channel(EVENT_BUFFER);
         let (remote_prefs_changed, _) = broadcast::channel(8);
         let (server_prefs_changed, _) = broadcast::channel(8);
-        let model_service = ModelService::open(models_dir());
         // The judge is **not** built here. A launch with nobody listening has no
         // reason to hold a model, and the sidecar it starts is the largest thing
         // this process owns. `phone_attached` installs it, `release_judge_if_idle`
@@ -961,6 +977,10 @@ impl Core {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(Arc::new(LayoutService::new(judge)));
+        *self
+            .manifest
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(manifest.clone());
         tracing::info!(model = %manifest.id, "layout: started, a phone is attached");
         true
     }
@@ -1125,6 +1145,9 @@ impl Core {
             self.narrator_prefs.bind(dir.join("narrator-prefs.json"));
             self.narrative_store.bind(dir.join("narratives"));
         }
+        self.model_service
+            .select_for_tier(self.narrator_prefs.prefer_lite());
+        self.sync_layout();
     }
 
     /// The narrative-judge settings, including the builder Desktop-D3B calls.
@@ -1140,6 +1163,34 @@ impl Core {
     /// Base URL of a sidecar that is already answering, without starting one.
     pub fn narrator_sidecar_endpoint(&self) -> Option<String> {
         self.model_service.runtime_endpoint()
+    }
+
+    /// The local narrative sidecar, starting it when a phone holds the lease.
+    ///
+    /// An idle desktop, a cloud tier, and a v1 model stay on the rule narrator.
+    /// The start happens before the per-request timeout, so a cold `llama-server`
+    /// does not eat the inference budget.
+    pub async fn ensure_narrator_sidecar_endpoint(&self) -> Option<String> {
+        if let Some(endpoint) = self.model_service.runtime_endpoint() {
+            return Some(endpoint);
+        }
+        if !self.narrator_prefs.is_local_tier() || !self.has_judge() {
+            return None;
+        }
+        let active = self.active_model()?;
+        if !active.supports("narrative.v2") {
+            return None;
+        }
+        match self.model_service.ensure_endpoint().await {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                tracing::warn!(
+                    model = %active.id,
+                    "narrative: could not start local sidecar: {error}"
+                );
+                None
+            }
+        }
     }
 
     /// Where a caller hears that a delegation learned, or archived, its target.
@@ -2358,9 +2409,9 @@ impl Core {
                             core.publish(ApiEvent::ModelProgress { download })
                         }
                         ModelEvent::Changed(model) => {
-                            // A finished download is a new judge: without this the
-                            // kernel would keep the rule fallback until the next
-                            // launch.
+                            // Refresh the manifest. The judge is installed only
+                            // while a phone holds the lease; a download that
+                            // finishes on an idle desktop must not take one.
                             core.sync_layout();
                             core.publish(ApiEvent::ModelChanged { model: *model })
                         }
@@ -2836,26 +2887,36 @@ impl Core {
         Ok(manifest)
     }
 
-    /// Re-read the model the service holds and install (or remove) the judge.
+    /// Re-read the model the service holds and, when a phone holds the lease,
+    /// install (or remove) the judge.
     ///
     /// Called when a download finishes and when the window switches models: the
     /// judge is built from the service, so the port is not frozen at launch.
+    /// The manifest is refreshed either way. The layout is not: a desktop with
+    /// no phone and no judge must stay that way, or a model event would buy
+    /// the lease back the moment it was released.
     fn sync_layout(&self) {
-        match self.model_service.manifest() {
-            Some(manifest) => {
-                let judge = Arc::new(models::SidecarJudge::new(Arc::clone(&self.model_service)));
-                if let Ok(mut slot) = self.layout.write() {
-                    *slot = Some(Arc::new(LayoutService::new(judge)));
-                }
-                if let Ok(mut slot) = self.manifest.write() {
-                    *slot = Some(manifest);
-                }
+        let from_env = env_manifest();
+        let manifest = from_env.clone().or_else(|| self.model_service.manifest());
+        if let Ok(mut slot) = self.manifest.write() {
+            *slot = manifest.clone();
+        }
+        let Some(manifest) = manifest else {
+            if let Ok(mut slot) = self.layout.write() {
+                *slot = None;
             }
-            None => {
-                if let Ok(mut slot) = self.layout.write() {
-                    *slot = None;
-                }
-            }
+            return;
+        };
+        if !(self.has_judge() || self.phones_attached() > 0) {
+            return;
+        }
+        let judge: Arc<dyn agi_layout::Judge> = if from_env.is_some() {
+            manifest.judge()
+        } else {
+            Arc::new(models::SidecarJudge::new(Arc::clone(&self.model_service)))
+        };
+        if let Ok(mut slot) = self.layout.write() {
+            *slot = Some(Arc::new(LayoutService::new(judge)));
         }
     }
 
@@ -4575,6 +4636,19 @@ impl Core {
                     .update(tier, cloud_endpoint, cloud_model, cloud_api_key)
                 {
                     Ok(narrator) => {
+                        match narrator.tier {
+                            agi_protocol::NarratorTier::Mizarllm => {
+                                self.model_service.select_for_tier_async(false).await;
+                                self.sync_layout();
+                            }
+                            agi_protocol::NarratorTier::MizarllmLite => {
+                                self.model_service.select_for_tier_async(true).await;
+                                self.sync_layout();
+                            }
+                            agi_protocol::NarratorTier::Cloud => {
+                                self.model_service.stop_sidecar().await;
+                            }
+                        }
                         self.publish(ApiEvent::NarratorPrefsChanged {
                             narrator: narrator.clone(),
                         });
@@ -6496,6 +6570,148 @@ mod tests {
         let ping = core.dispatch(Command::Ping).await;
         assert!(ping.ok);
     }
+
+    fn plant_weight(dir: &std::path::Path, id: &str, version: &str, narrative_v2: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        let capabilities = if narrative_v2 {
+            ",\n  \"capabilities\": [\"narrative.v2\"]"
+        } else {
+            ""
+        };
+        let manifest = format!(
+            r#"{{
+  "id": "{id}",
+  "version": "{version}",
+  "backend": {{ "kind": "rule" }},
+  "labels": {{ "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }}{capabilities}
+}}"#
+        );
+        std::fs::write(dir.join(format!("{id}.json")), manifest).unwrap();
+        std::fs::write(dir.join(format!("{id}.gguf")), b"weights").unwrap();
+    }
+
+    fn core_with_models(dir: &std::path::Path) -> Arc<Core> {
+        Core::with_model_service(Vec::new(), ModelService::open(dir.to_path_buf()))
+    }
+
+    #[test]
+    fn load_preferences_selects_lite_without_installing_the_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        plant_weight(&models, "mizarllm-v1", "1.0.0", false);
+        plant_weight(&models, "mizarllm-v2", "2.0.0", true);
+        plant_weight(&models, "mizarllm-lite-v2", "2.0.0", true);
+        std::fs::write(
+            dir.path().join("narrator-prefs.json"),
+            r#"{"tier":"mizarllm_lite","preferLite":true}"#,
+        )
+        .unwrap();
+
+        let core = core_with_models(&models);
+        assert_eq!(core.models().manifest().unwrap().id, "mizarllm-v2");
+        core.load_preferences(dir.path().join("preferences.json"));
+        assert_eq!(core.active_model().unwrap().id, "mizarllm-lite-v2");
+        assert!(
+            !core.has_judge(),
+            "loading a Lite preference must not buy the phone lease"
+        );
+        assert_eq!(core.phones_attached(), 0);
+    }
+
+    #[tokio::test]
+    async fn set_narrator_prefs_switches_mizarllm_and_lite() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        plant_weight(&models, "mizarllm-v2", "2.0.0", true);
+        plant_weight(&models, "mizarllm-lite-v2", "2.0.0", true);
+        let core = core_with_models(&models);
+        core.load_preferences(dir.path().join("preferences.json"));
+        assert_eq!(core.active_model().unwrap().id, "mizarllm-v2");
+        assert!(!core.has_judge());
+
+        core.start().await;
+        let mut events = core.subscribe();
+        let lite = core
+            .dispatch(Command::SetNarratorPrefs {
+                tier: agi_protocol::NarratorTier::MizarllmLite,
+                cloud_endpoint: None,
+                cloud_model: None,
+                cloud_api_key: None,
+            })
+            .await;
+        assert!(lite.ok, "{lite:?}");
+        assert_eq!(core.active_model().unwrap().id, "mizarllm-lite-v2");
+
+        let full = core
+            .dispatch(Command::SetNarratorPrefs {
+                tier: agi_protocol::NarratorTier::Mizarllm,
+                cloud_endpoint: None,
+                cloud_model: None,
+                cloud_api_key: None,
+            })
+            .await;
+        assert!(full.ok, "{full:?}");
+        assert_eq!(core.active_model().unwrap().id, "mizarllm-v2");
+
+        let mut saw_model = false;
+        let mut saw_prefs = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !(saw_model && saw_prefs) {
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Ok(ApiEvent::ModelChanged { .. })) => saw_model = true,
+                Ok(Ok(ApiEvent::NarratorPrefsChanged { .. })) => saw_prefs = true,
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_model, "a tier switch publishes ModelChanged");
+        assert!(saw_prefs, "a tier switch publishes NarratorPrefsChanged");
+    }
+
+    #[tokio::test]
+    async fn ensure_narrator_sidecar_stays_down_without_a_lease_cloud_or_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        plant_weight(&models, "mizarllm-v2", "2.0.0", true);
+        plant_weight(&models, "mizarllm-lite-v2", "2.0.0", true);
+        let core = core_with_models(&models);
+        core.load_preferences(dir.path().join("preferences.json"));
+        assert!(!core.has_judge());
+        let mut events = core.models().subscribe();
+        assert!(core.ensure_narrator_sidecar_endpoint().await.is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "no phone lease, so the sidecar stays down"
+        );
+
+        core.install_test_judge();
+        core.narrator_prefs()
+            .update(agi_protocol::NarratorTier::Cloud, None, None, None)
+            .unwrap();
+        let mut events = core.models().subscribe();
+        assert!(core.ensure_narrator_sidecar_endpoint().await.is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "cloud does not start the local sidecar"
+        );
+
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let v1 = legacy_dir.path().join("models");
+        plant_weight(&v1, "mizarllm-v1", "1.0.0", false);
+        let legacy = core_with_models(&v1);
+        legacy.load_preferences(legacy_dir.path().join("preferences.json"));
+        legacy.install_test_judge();
+        assert_eq!(legacy.active_model().unwrap().id, "mizarllm-v1");
+        assert!(legacy.narrator_prefs().is_local_tier());
+        let mut events = legacy.models().subscribe();
+        assert!(legacy.ensure_narrator_sidecar_endpoint().await.is_none());
+        assert!(
+            events.try_recv().is_err(),
+            "v1 does not advertise narrative.v2"
+        );
+        assert_eq!(legacy.models().state().runtime.state, "stopped");
+    }
 }
 
 // ---------------------------------------------------------------- layout glue
@@ -6545,6 +6761,7 @@ fn env_manifest() -> Option<ModelManifest> {
             waiting: Some(SessionState::Background.code()),
         },
         note: "from MIZAR_LAYOUT_URL".to_string(),
+        capabilities: Vec::new(),
     })
 }
 

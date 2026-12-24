@@ -89,6 +89,13 @@ pub struct ModelManifest {
     /// Free-form note shown in the desktop UI. Not used by the kernel.
     #[serde(default)]
     pub note: String,
+    /// Capability tags advertised by this model manifest.
+    ///
+    /// A v1 manifest has no such field and defaults to empty; the narrative
+    /// judge only activates a local model whose manifest advertises
+    /// `"narrative.v2"`, so old weights can never be fed the v2 prompt.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Why a manifest was rejected.
@@ -139,6 +146,11 @@ impl ModelManifest {
     /// Unknown state codes are the interesting case: a manifest from a newer
     /// release can name a state this build predates, and the honest answer is to
     /// refuse the model rather than draw the wrong thing on the phone.
+    /// Whether the manifest advertises a capability tag (e.g. `narrative.v2`).
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|item| item == capability)
+    }
+
     pub fn validate(&self) -> Result<(), ManifestError> {
         if self.id.is_empty()
             || !self
@@ -376,5 +388,21 @@ mod tests {
         assert_eq!(registry.active().unwrap().id, "mizarllm-v1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn capabilities_default_empty_for_v1_and_parse_new_tags() {
+        let old = ModelManifest::parse(manifest_json()).unwrap();
+        assert!(old.capabilities.is_empty());
+        assert!(!old.supports("narrative.v2"));
+        let with_cap = r#"{
+            "id": "mizarllm-v2",
+            "version": "v2",
+            "backend": { "kind": "http", "endpoint": "http://127.0.0.1:8791" },
+            "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 },
+            "capabilities": ["narrative.v2"]
+        }"#;
+        let m = ModelManifest::parse(with_cap).unwrap();
+        assert!(m.supports("narrative.v2"));
+        assert!(!m.supports("narrative.v1"));
     }
 }

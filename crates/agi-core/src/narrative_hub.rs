@@ -473,7 +473,8 @@ impl NarrativeHub {
         };
         let hub = Arc::clone(self);
         handle.spawn(async move {
-            let narrator = hub.narrator();
+            // Cold-booting llama-server is not part of the inference budget.
+            let narrator = hub.narrator().await;
             let focus =
                 tokio::time::timeout(CLOUD_NARRATOR_TIMEOUT, narrator.live_focus(&job.input))
                     .await
@@ -492,7 +493,7 @@ impl NarrativeHub {
         };
         let hub = Arc::clone(self);
         handle.spawn(async move {
-            let narrator = hub.narrator();
+            let narrator = hub.narrator().await;
             let settled =
                 tokio::time::timeout(CLOUD_NARRATOR_TIMEOUT, narrator.settle_turn(&job.input))
                     .await
@@ -552,16 +553,19 @@ impl NarrativeHub {
         self.broadcast(events, provenance);
     }
 
-    fn narrator(&self) -> Arc<dyn Narrator> {
-        self.owner
+    async fn narrator(&self) -> Arc<dyn Narrator> {
+        let core = self
+            .owner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .upgrade()
-            .map(|core| {
-                core.narrator_prefs
-                    .build_narrator(core.narrator_sidecar_endpoint())
-            })
-            .unwrap_or_else(|| Arc::new(RuleNarrator))
+            .upgrade();
+        let Some(core) = core else {
+            return Arc::new(RuleNarrator);
+        };
+        let endpoint = core.ensure_narrator_sidecar_endpoint().await;
+        let active = core.active_model();
+        core.narrator_prefs
+            .build_narrator(endpoint, active.as_ref())
     }
 
     fn save(&self, session: &SessionKey, snapshot: &SessionNarrativeSnapshot) {

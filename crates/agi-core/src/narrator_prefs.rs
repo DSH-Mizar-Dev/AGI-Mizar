@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use agi_layout::{
-    Narrator, OpenAiChatNarrator, RuleNarrator, CLOUD_NARRATOR_TIMEOUT, LOCAL_NARRATOR_TIMEOUT,
+    ModelManifest, Narrator, OpenAiChatNarrator, RuleNarrator, CLOUD_NARRATOR_TIMEOUT,
+    LOCAL_NARRATOR_TIMEOUT,
 };
 use agi_protocol::{NarratorPrefs, NarratorTier};
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,21 @@ impl NarratorPrefsStore {
         self.stored().view()
     }
 
+    /// Which local build the operator last asked for.
+    ///
+    /// Cloud does not clear it, so coming back still knows whether that was Lite.
+    pub fn prefer_lite(&self) -> bool {
+        self.stored().prefer_lite
+    }
+
+    /// Whether the stored tier runs a model on this machine.
+    pub fn is_local_tier(&self) -> bool {
+        matches!(
+            self.stored().tier,
+            NarratorTier::Mizarllm | NarratorTier::MizarllmLite
+        )
+    }
+
     /// Apply one settings change.
     ///
     /// `None` keeps the stored endpoint, model or key. `Some("")` clears it.
@@ -131,10 +147,17 @@ impl NarratorPrefsStore {
     /// The narrator for the stored tier.
     ///
     /// `local_sidecar_endpoint` is the base URL of a sidecar that is already
-    /// answering. Cloud needs a non-empty endpoint and model. Either local
-    /// tier needs that sidecar URL. Everything else is the rule narrator, and
+    /// answering. `local_model` is the currently active model manifest; a
+    /// local tier is only allowed to call it when the manifest advertises the
+    /// frozen `narrative.v2` prompt contract (legacy v1 manifests have empty
+    /// capabilities and fall back to the rule narrator). Cloud needs a
+    /// non-empty endpoint and model. Everything else is the rule narrator, and
     /// this function does not report why.
-    pub fn build_narrator(&self, local_sidecar_endpoint: Option<String>) -> Arc<dyn Narrator> {
+    pub fn build_narrator(
+        &self,
+        local_sidecar_endpoint: Option<String>,
+        local_model: Option<&ModelManifest>,
+    ) -> Arc<dyn Narrator> {
         let stored = self.stored();
         match stored.tier {
             NarratorTier::Cloud => {
@@ -152,12 +175,20 @@ impl NarratorPrefsStore {
                 }
             }
             NarratorTier::Mizarllm | NarratorTier::MizarllmLite => {
-                if let Some(endpoint) = local_sidecar_endpoint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|endpoint| !endpoint.is_empty())
-                {
-                    return Arc::new(OpenAiChatNarrator::local(endpoint, LOCAL_NARRATOR_TIMEOUT));
+                let supports_v2 = local_model
+                    .map(|manifest| manifest.supports("narrative.v2"))
+                    .unwrap_or(false);
+                if supports_v2 {
+                    if let Some(endpoint) = local_sidecar_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|endpoint| !endpoint.is_empty())
+                    {
+                        return Arc::new(OpenAiChatNarrator::local(
+                            endpoint,
+                            LOCAL_NARRATOR_TIMEOUT,
+                        ));
+                    }
                 }
             }
         }
@@ -369,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn an_unready_tier_is_the_rule_narrator_and_a_ready_one_is_not() {
         let store = NarratorPrefsStore::new();
-        let rules = store.build_narrator(None);
+        let rules = store.build_narrator(None, None);
         let gloss = rules
             .gloss_command("git status --short", NarrativeLocale::Zh)
             .await;
@@ -383,7 +414,7 @@ mod tests {
                 Some(secret().into()),
             )
             .unwrap();
-        let cloud = store.build_narrator(Some("http://127.0.0.1:9".into()));
+        let cloud = store.build_narrator(Some("http://127.0.0.1:9".into()), None);
         assert_eq!(
             cloud
                 .gloss_command("git status --short", NarrativeLocale::Zh)
@@ -394,7 +425,7 @@ mod tests {
         store
             .update(NarratorTier::Cloud, Some(String::new()), None, None)
             .unwrap();
-        let fallen_back = store.build_narrator(None);
+        let fallen_back = store.build_narrator(None, None);
         assert_eq!(
             fallen_back
                 .gloss_command("git status --short", NarrativeLocale::Zh)
@@ -408,7 +439,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .build_narrator(None)
+                .build_narrator(None, None)
                 .gloss_command("git status --short", NarrativeLocale::Zh)
                 .await
                 .as_deref(),
@@ -416,8 +447,66 @@ mod tests {
         );
         assert_eq!(
             store
-                .build_narrator(Some("http://127.0.0.1:1".into()))
+                .build_narrator(Some("http://127.0.0.1:1".into()), Some(&v2_manifest()))
                 .gloss_command("git status --short", NarrativeLocale::Zh)
+                .await,
+            None
+        );
+    }
+    fn v2_manifest() -> ModelManifest {
+        ModelManifest::parse(
+            r#"{
+                "id": "mizarllm-v2",
+                "version": "v2",
+                "backend": { "kind": "rule" },
+                "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 },
+                "capabilities": ["narrative.v2"]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn v1_manifest() -> ModelManifest {
+        ModelManifest::parse(
+            r#"{
+                "id": "mizarllm-v1",
+                "version": "v1",
+                "backend": { "kind": "rule" },
+                "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_narrator_requires_model_capability_narrative_v2() {
+        let store = NarratorPrefsStore::new();
+        store
+            .update(NarratorTier::Mizarllm, None, None, None)
+            .unwrap();
+        let endpoint = Some("http://127.0.0.1:1".into());
+
+        // Legacy v1 manifest (no capability) -> silent RuleNarrator fallback.
+        let legacy = store.build_narrator(endpoint.clone(), Some(&v1_manifest()));
+        assert_eq!(
+            legacy
+                .gloss_command("git status --short", NarrativeLocale::Zh)
+                .await
+                .as_deref(),
+            Some("正在查看工作区状态")
+        );
+        let missing = store.build_narrator(endpoint.clone(), None);
+        assert_eq!(
+            missing
+                .gloss_command("git status --short", NarrativeLocale::Zh)
+                .await
+                .as_deref(),
+            Some("正在查看工作区状态")
+        );
+        // Advertised narrative.v2 can use the local sidecar (unreachable here -> None).
+        let v2 = store.build_narrator(endpoint, Some(&v2_manifest()));
+        assert_eq!(
+            v2.gloss_command("git status --short", NarrativeLocale::Zh)
                 .await,
             None
         );

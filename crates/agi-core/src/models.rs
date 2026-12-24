@@ -336,18 +336,31 @@ impl ModelService {
     /// Open the model directory and adopt whatever is already installed.
     ///
     /// A directory that does not exist is not an error: it is the machine that
-    /// has not downloaded anything yet.
+    /// has not downloaded anything yet. `MIZAR_MODEL`, when it names an id,
+    /// still wins. Otherwise the weights on disk decide: the fullest
+    /// `narrative.v2` model, then any `narrative.v2` model, then a legacy
+    /// file. A directory that has manifests and no weights keeps the old
+    /// single-file answer, so a fixture that never shipped a `.gguf` still
+    /// activates.
     pub fn open(dir: PathBuf) -> Arc<Self> {
         let registry = ModelRegistry::open(&dir);
-        let mut active = registry.activate_from_env();
-        if active.is_none() {
-            // A directory that holds exactly one model has already answered the
-            // question "which one"; the env var only overrides it.
-            let installed = registry.list();
-            if installed.len() == 1 {
-                active = installed.into_iter().next();
+        let active = if let Some(id) = pinned_model_id() {
+            registry.activate(&id).ok()
+        } else {
+            let all = registry.list();
+            let with_weights: Vec<ModelManifest> = all
+                .iter()
+                .filter(|manifest| dir.join(format!("{}.gguf", manifest.id)).exists())
+                .cloned()
+                .collect();
+            if !with_weights.is_empty() {
+                pick_preferred(&with_weights, false)
+            } else if all.len() == 1 {
+                all.into_iter().next()
+            } else {
+                None
             }
-        }
+        };
         let (events, _) = broadcast::channel(64);
         let pid_file = dir.join(".runtime.pid");
         let service = Arc::new(Self {
@@ -398,6 +411,82 @@ impl ModelService {
             .clone()
     }
 
+    /// Every manifest in this directory whose weights are actually on disk.
+    ///
+    /// Order is the registry's order (by id). A manifest with no `.gguf` is
+    /// not installed, whatever the JSON claims.
+    pub fn installed_manifests(&self) -> Vec<ModelManifest> {
+        ModelRegistry::open(&self.dir)
+            .list()
+            .into_iter()
+            .filter(|manifest| self.weights_of(&manifest.id, false).exists())
+            .collect()
+    }
+
+    /// Point the active model at the local tier the operator asked for.
+    ///
+    /// Safe before a Tokio runtime exists: the sidecar is stopped only when a
+    /// runtime can spawn the task. `MIZAR_MODEL` pins the choice, the same way
+    /// it does at launch. An unchanged choice does not stop anything and does
+    /// not publish.
+    pub fn select_for_tier(&self, prefer_lite: bool) -> Option<ModelManifest> {
+        if pinned_model_id().is_some() {
+            return self.manifest();
+        }
+        let chosen = pick_preferred(&self.installed_manifests(), prefer_lite)?;
+        if self.same_active(&chosen) {
+            return Some(chosen);
+        }
+        self.adopt(&chosen);
+        self.stop_runtime_in_background();
+        self.publish(ModelEvent::Changed(Box::new(self.state())));
+        Some(chosen)
+    }
+
+    /// [`Self::select_for_tier`], waiting until the sidecar has exited.
+    ///
+    /// The event is published after the stop, so `state().runtime.state` is
+    /// already `"stopped"` when the window reads it.
+    pub async fn select_for_tier_async(&self, prefer_lite: bool) -> Option<ModelManifest> {
+        if pinned_model_id().is_some() {
+            return self.manifest();
+        }
+        let chosen = pick_preferred(&self.installed_manifests(), prefer_lite)?;
+        if self.same_active(&chosen) {
+            return Some(chosen);
+        }
+        self.adopt(&chosen);
+        self.runtime.stop().await;
+        self.publish(ModelEvent::Changed(Box::new(self.state())));
+        Some(chosen)
+    }
+
+    fn same_active(&self, chosen: &ModelManifest) -> bool {
+        self.manifest()
+            .is_some_and(|current| current.id == chosen.id && current.version == chosen.version)
+    }
+
+    fn adopt(&self, chosen: &ModelManifest) {
+        *self
+            .active
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(chosen.clone());
+    }
+
+    /// Stop the sidecar on a runtime, if this thread has one.
+    ///
+    /// `activate` and `rollback` are synchronous, and a unit test calls them
+    /// with no reactor. `tokio::spawn` panics there; skipping the stop is the
+    /// honest answer, because there is no sidecar a sync caller could have started.
+    fn stop_runtime_in_background(&self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let runtime = Arc::clone(&self.runtime);
+            handle.spawn(async move {
+                runtime.stop().await;
+            });
+        }
+    }
+
     /// Stop the sidecar but keep the installed model.
     ///
     /// The kernel calls this when nobody is listening any more: a phone that
@@ -405,8 +494,14 @@ impl ModelService {
     /// `llama-server` holding several hundred megabytes for a desktop nobody is
     /// watching is the memory the lease exists to give back. The next verdict,
     /// if one is ever asked for, restarts it through `ensure_endpoint`.
+    /// A transition out of `stopped` is published so the settings row updates;
+    /// stopping something that is already stopped is silent.
     pub async fn stop_sidecar(&self) {
+        let publish = self.runtime.view().state != "stopped";
         self.runtime.stop().await;
+        if publish {
+            self.publish(ModelEvent::Changed(Box::new(self.state())));
+        }
     }
 
     /// One model's weights, by the convention that keeps the directory readable:
@@ -495,7 +590,11 @@ impl ModelService {
         let active = manifest
             .as_ref()
             .and_then(|manifest| self.installed_from(manifest, false));
-        let installed = active.iter().cloned().collect();
+        let installed = self
+            .installed_manifests()
+            .iter()
+            .filter_map(|model| self.installed_from(model, false))
+            .collect();
         let previous = self.read_previous_manifest().and_then(|manifest| {
             let model = self.installed_from(&manifest, true)?;
             Some(model)
@@ -968,8 +1067,7 @@ impl ModelService {
         }
         // The process holds the old weights; a switch that keeps it running
         // judges the next turn with the model it just replaced.
-        let runtime = Arc::clone(&self.runtime);
-        tokio::spawn(async move { runtime.stop().await });
+        self.stop_runtime_in_background();
         self.publish(ModelEvent::Changed(Box::new(self.state())));
         Ok(manifest)
     }
@@ -1043,8 +1141,7 @@ impl ModelService {
             *active = Some(previous.clone());
         }
         // The sidecar holds the model that was just replaced.
-        let runtime = Arc::clone(&self.runtime);
-        tokio::spawn(async move { runtime.stop().await });
+        self.stop_runtime_in_background();
         self.publish(ModelEvent::Changed(Box::new(self.state())));
         Ok(previous)
     }
@@ -1088,8 +1185,19 @@ impl ModelService {
         if !weights.exists() {
             return Err(format!("{} has no weights on disk", manifest.id));
         }
-        let port = self.runtime.ensure(&weights).await?;
-        Ok(format!("http://127.0.0.1:{port}"))
+        let was_ready = self.runtime.view().state == "ready";
+        match self.runtime.ensure(&weights).await {
+            Ok(port) => {
+                if !was_ready {
+                    self.publish(ModelEvent::Changed(Box::new(self.state())));
+                }
+                Ok(format!("http://127.0.0.1:{port}"))
+            }
+            Err(error) => {
+                self.publish(ModelEvent::Changed(Box::new(self.state())));
+                Err(error)
+            }
+        }
     }
 
     /// Stop the sidecar. Called on shutdown.
@@ -1125,6 +1233,82 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|error| format!("could not write {}: {error}", temp.display()))?;
     std::fs::rename(&temp, path)
         .map_err(|error| format!("could not move {} into place: {error}", temp.display()))
+}
+
+/// `MIZAR_MODEL`, when it names an id. Empty and whitespace do not pin.
+fn pinned_model_id() -> Option<String> {
+    std::env::var("MIZAR_MODEL")
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// Whether this manifest is the Lite build.
+///
+/// The id is the contract the directory already uses (`mizarllm-lite-v2`);
+/// the tier does not get a second field to drift from that name.
+fn is_lite_manifest(manifest: &ModelManifest) -> bool {
+    manifest.id.to_ascii_lowercase().contains("lite")
+}
+
+/// The model a tier should run, or `None` when the directory is empty.
+///
+/// Rank, best first: a `narrative.v2` model of the asked-for build, then any
+/// `narrative.v2` model, then anything installed (a v1 file still answers).
+/// The same rank keeps the highest [`is_newer`] version, and a tie keeps the
+/// smaller id so two launches agree.
+fn pick_preferred(installed: &[ModelManifest], prefer_lite: bool) -> Option<ModelManifest> {
+    let mut ranked: Vec<&ModelManifest> = installed.iter().collect();
+    ranked.sort_by(|left, right| {
+        tier_rank(left, prefer_lite)
+            .cmp(&tier_rank(right, prefer_lite))
+            .then_with(|| {
+                if is_newer(&left.version, &right.version) {
+                    std::cmp::Ordering::Less
+                } else if is_newer(&right.version, &left.version) {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    ranked.first().map(|manifest| (*manifest).clone())
+}
+
+/// Lower is a better fit for `prefer_lite`.
+fn tier_rank(manifest: &ModelManifest, prefer_lite: bool) -> u8 {
+    if manifest.supports("narrative.v2") && is_lite_manifest(manifest) == prefer_lite {
+        0
+    } else if manifest.supports("narrative.v2") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Arguments for one `llama-server` a phone judge can afford.
+///
+/// Context is 2048 because the narrative prompts fit there. Flash attention is
+/// on, and both KV caches are `q8_0`, which is what keeps RSS down. Four
+/// threads match the CPU build this ships beside.
+pub(crate) fn llama_server_args(weights: &Path, port: u16) -> Vec<std::ffi::OsString> {
+    vec![
+        "-m".into(),
+        weights.as_os_str().to_os_string(),
+        "--port".into(),
+        port.to_string().into(),
+        "--ctx-size".into(),
+        "2048".into(),
+        "-fa".into(),
+        "on".into(),
+        "-ctk".into(),
+        "q8_0".into(),
+        "-ctv".into(),
+        "q8_0".into(),
+        "-t".into(),
+        "4".into(),
+    ]
 }
 
 /// Whether `candidate` is a later version than `current`.
@@ -1341,14 +1525,7 @@ impl Runtime {
 
         let port = free_port().await?;
         let child = agi_platform::command(&binary)
-            .arg("-m")
-            .arg(weights)
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--ctx-size")
-            .arg("4096")
-            .arg("-t")
-            .arg("4")
+            .args(llama_server_args(weights, port))
             .kill_on_drop(true)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1488,5 +1665,153 @@ mod tests {
             release.url_for("v2", "m.gguf"),
             "https://github.com/a/b/releases/download/v2/m.gguf"
         );
+    }
+
+    #[test]
+    fn llama_server_args_quantizes_the_kv_cache() {
+        let args = llama_server_args(Path::new("/models/mizarllm-v2.gguf"), 8791);
+        let text: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            text,
+            vec![
+                "-m",
+                "/models/mizarllm-v2.gguf",
+                "--port",
+                "8791",
+                "--ctx-size",
+                "2048",
+                "-fa",
+                "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-t",
+                "4",
+            ]
+        );
+    }
+
+    /// `narrative.v2` when the model can speak the frozen prompt. `lite` marks
+    /// the small build. Versions are real semver so the rank, not the filename,
+    /// decides.
+    fn plant(dir: &Path, id: &str, version: &str, narrative_v2: bool) {
+        let capabilities = if narrative_v2 {
+            ",\n  \"capabilities\": [\"narrative.v2\"]"
+        } else {
+            ""
+        };
+        let manifest = format!(
+            r#"{{
+  "id": "{id}",
+  "version": "{version}",
+  "backend": {{ "kind": "rule" }},
+  "labels": {{ "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }}{capabilities}
+}}"#,
+        );
+        std::fs::write(dir.join(format!("{id}.json")), manifest).unwrap();
+        std::fs::write(dir.join(format!("{id}.gguf")), b"weights").unwrap();
+    }
+
+    fn plant_trio(dir: &Path) {
+        plant(dir, "mizarllm-v1", "1.0.0", false);
+        plant(dir, "mizarllm-v2", "2.0.0", true);
+        plant(dir, "mizarllm-lite-v2", "2.0.0", true);
+    }
+
+    #[test]
+    fn open_defaults_to_full_v2_and_the_tier_switches_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_trio(dir.path());
+        let service = ModelService::open(dir.path().to_path_buf());
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-v2");
+        let installed: Vec<String> = service
+            .state()
+            .installed
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        assert_eq!(
+            installed,
+            vec![
+                "mizarllm-lite-v2".to_string(),
+                "mizarllm-v1".to_string(),
+                "mizarllm-v2".to_string(),
+            ]
+        );
+
+        let lite = service.select_for_tier(true).unwrap();
+        assert_eq!(lite.id, "mizarllm-lite-v2");
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-lite-v2");
+
+        let full = service.select_for_tier(false).unwrap();
+        assert_eq!(full.id, "mizarllm-v2");
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-v2");
+    }
+
+    #[test]
+    fn v1_alone_is_still_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        plant(dir.path(), "mizarllm-v1", "1.0.0", false);
+        let service = ModelService::open(dir.path().to_path_buf());
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-v1");
+        assert_eq!(
+            service.select_for_tier(true).unwrap().id,
+            "mizarllm-v1",
+            "a request for Lite still has to run the only model on disk"
+        );
+        assert_eq!(service.select_for_tier(false).unwrap().id, "mizarllm-v1");
+    }
+
+    #[test]
+    fn lite_alone_satisfies_a_request_for_the_full_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        plant(dir.path(), "mizarllm-lite-v2", "2.0.0", true);
+        let service = ModelService::open(dir.path().to_path_buf());
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-lite-v2");
+        let chosen = service.select_for_tier(false).unwrap();
+        assert_eq!(chosen.id, "mizarllm-lite-v2");
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-lite-v2");
+    }
+
+    #[test]
+    fn a_lone_manifest_without_weights_still_activates() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{
+            "id": "mizarllm-v1",
+            "version": "1.0.0",
+            "backend": { "kind": "rule" },
+            "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }
+        }"#;
+        std::fs::write(dir.path().join("mizarllm-v1.json"), manifest).unwrap();
+        let service = ModelService::open(dir.path().to_path_buf());
+        assert_eq!(service.manifest().unwrap().id, "mizarllm-v1");
+        assert!(service.state().installed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_for_tier_async_publishes_a_stopped_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        plant_trio(dir.path());
+        let service = ModelService::open(dir.path().to_path_buf());
+        service.runtime.set(RuntimeView {
+            state: "ready".to_string(),
+            port: Some(9),
+            detail: None,
+        });
+        let mut events = service.subscribe();
+        let chosen = service.select_for_tier_async(true).await.unwrap();
+        assert_eq!(chosen.id, "mizarllm-lite-v2");
+        match events.try_recv().unwrap() {
+            ModelEvent::Changed(view) => {
+                assert_eq!(view.runtime.state, "stopped");
+                assert_eq!(view.active.unwrap().id, "mizarllm-lite-v2");
+                assert_eq!(view.installed.len(), 3);
+            }
+            other => panic!("expected a model change, got {other:?}"),
+        }
     }
 }
