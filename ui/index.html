@@ -43,6 +43,17 @@
           material === 'vibrancy' || material === 'mica' || material === 'popover'
             ? material
             : 'none'
+
+        var accents = ['mizar', 'indigo', 'emerald', 'coral', 'graphite']
+        var accent = query.get('accent')
+        if (!accents.includes(accent)) {
+          try {
+            accent = localStorage.getItem('agi-mizar.accent')
+          } catch {
+            accent = null
+          }
+        }
+        document.documentElement.dataset.accent = accents.includes(accent) ? accent : 'mizar'
       })()
     </script>
   </head>

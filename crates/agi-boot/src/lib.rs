@@ -88,10 +88,11 @@ impl Booted {
     /// frame instead of flashing the wrong background while it asks the kernel.
     pub fn window_url(&self) -> String {
         format!(
-            "http://127.0.0.1:{}/?token={}&theme={}",
+            "http://127.0.0.1:{}/?token={}&theme={}&accent={}",
             self.api_port,
             self.api_token,
-            self.core.theme()
+            self.core.theme(),
+            self.core.accent()
         )
     }
 }

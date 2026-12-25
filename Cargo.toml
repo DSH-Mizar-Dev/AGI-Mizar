@@ -21,6 +21,7 @@ members = [
     "crates/agi-layout",
     "crates/agi-daemon",
 ]
+exclude = ["native/linux/agi-settings-linux"]
 resolver = "2"
 
 [workspace.package]

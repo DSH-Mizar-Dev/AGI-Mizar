@@ -6,7 +6,7 @@
 # headless box. It reads the same environment file the systemd unit does, so the
 # port and the API token never have to be typed twice.
 #
-# Usage: agi-mizar-web [open|url|start|stop|restart|status|logs]
+# Usage: agi-mizar-web [open|settings [tab]|url|start|stop|restart|status|logs]
 set -euo pipefail
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agi-mizar"
@@ -89,16 +89,51 @@ open_browser() {
   printf 'AGI Mizar Web UI: %s\n' "http://127.0.0.1:$PORT/"
 }
 
+ensure_kernel() {
+  need_curl
+  read_env
+  if ! curl -fsS -m 2 "$(health_url)" >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    systemctl --user enable --now "$UNIT" >/dev/null 2>&1 || true
+    wait_for_kernel || die "the kernel did not answer on port $PORT; see: journalctl --user -u $UNIT"
+  fi
+}
+
 case "${1:-open}" in
   open)
-    need_curl
-    read_env
-    if ! curl -fsS -m 2 "$(health_url)" >/dev/null 2>&1; then
-      systemctl --user daemon-reload >/dev/null 2>&1 || true
-      systemctl --user enable --now "$UNIT" >/dev/null 2>&1 || true
-      wait_for_kernel || die "the kernel did not answer on port $PORT; see: journalctl --user -u $UNIT"
-    fi
+    ensure_kernel
     open_browser "$(launch_url)"
+    ;;
+  settings)
+    ensure_kernel
+    tab="${2:-}"
+    case "$tab" in
+      ''|account|server|devices|approval|appearance|startup|privacy|about) ;;
+      *) die "unknown settings tab: $tab" ;;
+    esac
+
+    native_bin="${AGI_MIZAR_SETTINGS_BIN:-/usr/lib/agi-mizar/agi-mizar-settings}"
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    candidates=("$native_bin" "$HOME/.local/lib/agi-mizar/agi-mizar-settings" "$script_dir/../../bin/agi-mizar-settings")
+    native=""
+    for candidate in "${candidates[@]}"; do
+      if [ -x "$candidate" ]; then
+        native="$candidate"
+        break
+      fi
+    done
+
+    if [ -n "$native" ] \
+      && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; } \
+      && [ "${MIZAR_FORCE_WEB_SETTINGS:-0}" != "1" ]; then
+      if [ -n "$tab" ]; then
+        MIZAR_SETTINGS_TOKEN="$TOKEN" "$native" --base-url "http://127.0.0.1:$PORT" --tab "$tab" >/dev/null 2>&1 &
+      else
+        MIZAR_SETTINGS_TOKEN="$TOKEN" "$native" --base-url "http://127.0.0.1:$PORT" >/dev/null 2>&1 &
+      fi
+    else
+      open_browser "$(launch_url)&next=%2F%3Fwindow%3Dsettings"
+    fi
     ;;
   url)
     read_env
@@ -130,7 +165,7 @@ case "${1:-open}" in
     journalctl --user -u "$UNIT" -n "${2:-80}" --no-pager
     ;;
   *)
-    printf 'usage: agi-mizar-web [open|url|start|stop|restart|status|logs]\n' >&2
+    printf 'usage: agi-mizar-web [open|settings [tab]|url|start|stop|restart|status|logs]\n' >&2
     exit 2
     ;;
 esac

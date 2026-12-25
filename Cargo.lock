@@ -52,6 +52,7 @@ dependencies = [
  "agi-core",
  "agi-mizar",
  "agi-platform",
+ "async-trait",
  "block2",
  "chrono",
  "libc",

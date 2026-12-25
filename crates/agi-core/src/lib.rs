@@ -151,6 +151,8 @@ struct Store {
 pub struct Preferences {
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_accent")]
+    pub accent: String,
     /// Whether the first-run guide has been completed.
     #[serde(default)]
     pub onboarding: Onboarding,
@@ -408,10 +410,15 @@ fn default_theme() -> String {
     "system".to_string()
 }
 
+fn default_accent() -> String {
+    "mizar".to_string()
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: default_theme(),
+            accent: default_accent(),
             onboarding: Onboarding::default(),
             engines: EnginePrefs::default(),
             dataset: DatasetPrefs::default(),
@@ -541,6 +548,58 @@ pub fn valid_theme(theme: &str) -> bool {
     matches!(theme, "system" | "light" | "dark" | "oled")
 }
 
+/// Whether an accent name is one this window can paint.
+pub fn valid_accent(accent: &str) -> bool {
+    matches!(
+        accent,
+        "mizar" | "indigo" | "emerald" | "coral" | "graphite"
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShellSettingsDto {
+    pub launch_at_login: bool,
+    pub show_dock_icon: bool,
+    pub tray_menu_only: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShellSettingsPatchDto {
+    #[serde(default)]
+    pub launch_at_login: Option<bool>,
+    #[serde(default)]
+    pub show_dock_icon: Option<bool>,
+    #[serde(default)]
+    pub tray_menu_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateInfoDto {
+    pub current: String,
+    pub latest: Option<String>,
+    pub available: bool,
+    pub installable: bool,
+    pub release_url: Option<String>,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub supported: bool,
+}
+
+#[async_trait::async_trait]
+pub trait ShellBridge: Send + Sync {
+    async fn settings(&self) -> Result<ShellSettingsDto, String>;
+    async fn update_settings(
+        &self,
+        patch: ShellSettingsPatchDto,
+    ) -> Result<ShellSettingsDto, String>;
+    async fn update_info(&self) -> UpdateInfoDto;
+    async fn check_updates(&self) -> UpdateInfoDto;
+    async fn install_update(&self) -> Result<(), String>;
+}
+
+pub type AppearanceObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Installs the Claude Code hooks, from whatever knows where the shim is.
 type HookInstaller = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -586,6 +645,8 @@ pub struct Core {
     /// because the AppKit lookup belongs on its main thread.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     icon_provider: std::sync::OnceLock<app_icons::IconDataUriProvider>,
+    shell_bridge: RwLock<Option<Arc<dyn ShellBridge>>>,
+    appearance_observer: RwLock<Option<AppearanceObserver>>,
     /// The relay account this window is signed in to.
     account: account::AccountService,
     /// Delegations to same-account peers.
@@ -776,6 +837,27 @@ impl Core {
         let _ = self.icon_provider.set(provider);
     }
 
+    pub fn install_shell_bridge(&self, bridge: Arc<dyn ShellBridge>) {
+        *self
+            .shell_bridge
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bridge);
+    }
+
+    pub fn install_appearance_observer(&self, observer: AppearanceObserver) {
+        *self
+            .appearance_observer
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+    }
+
+    pub fn shell_bridge(&self) -> Option<Arc<dyn ShellBridge>> {
+        self.shell_bridge
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// One `data:` URI for this bundle id, or `None` when there is no icon.
     ///
     /// Without an installed provider the plain AppKit path is used, which is
@@ -826,6 +908,8 @@ impl Core {
             preferences: RwLock::new(Preferences::default()),
             preferences_path: RwLock::new(None),
             icon_provider: std::sync::OnceLock::new(),
+            shell_bridge: RwLock::new(None),
+            appearance_observer: RwLock::new(None),
             account: account::AccountService::new(account_base()),
             remote: remote::RemoteManager::new(),
             peers: peer::PeerStore::new(),
@@ -1126,8 +1210,11 @@ impl Core {
     /// Read the stored preferences, then remember where to write them.
     pub fn load_preferences(&self, path: PathBuf) {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(stored) = serde_json::from_str::<Preferences>(&text) {
+            if let Ok(mut stored) = serde_json::from_str::<Preferences>(&text) {
                 if valid_theme(&stored.theme) {
+                    if !valid_accent(&stored.accent) {
+                        stored.accent = default_accent();
+                    }
                     *self
                         .preferences
                         .write()
@@ -1423,11 +1510,62 @@ impl Core {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone()
         };
-        let Some(path) = path else {
-            return;
+        if path.is_some() {
+            self.save_preferences();
+        }
+        self.notify_appearance_observer();
+    }
+
+    /// The accent colour the window should start with.
+    pub fn accent(&self) -> String {
+        self.preferences
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .accent
+            .clone()
+    }
+
+    fn notify_appearance_observer(&self) {
+        let (theme, accent) = {
+            let preferences = self
+                .preferences
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (preferences.theme.clone(), preferences.accent.clone())
         };
-        let _ = path;
-        self.save_preferences();
+        if let Some(observer) = self
+            .appearance_observer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            observer(&theme, &accent);
+        }
+    }
+
+    /// Remember the accent colour for the next launch.
+    pub fn set_accent(&self, accent: &str) {
+        if !valid_accent(accent) {
+            return;
+        }
+        let path = {
+            let mut preferences = self
+                .preferences
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if preferences.accent == accent {
+                return;
+            }
+            preferences.accent = accent.to_string();
+            self.preferences_path
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if path.is_some() {
+            self.save_preferences();
+        }
+        self.notify_appearance_observer();
     }
 
     /// Whether the first-run guide has been completed for this build.
@@ -4625,6 +4763,13 @@ impl Core {
                 self.set_theme(&theme);
                 CommandResponse::done()
             }
+            Command::SetAccent { accent } => {
+                if !valid_accent(&accent) {
+                    return CommandResponse::error("MALFORMED_FRAME", "unknown accent");
+                }
+                self.set_accent(&accent);
+                CommandResponse::done()
+            }
             Command::SetNarratorPrefs {
                 tier,
                 cloud_endpoint,
@@ -5779,6 +5924,53 @@ mod tests {
         // A name this window cannot paint is refused rather than stored.
         core.set_theme("neon");
         assert_eq!(core.theme(), "dark");
+    }
+
+    #[test]
+    fn the_accent_is_remembered_between_launches_and_rejects_unknown_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let core = Core::new(Vec::new());
+        core.load_preferences(path.clone());
+        assert_eq!(core.accent(), "mizar");
+
+        core.set_accent("emerald");
+        assert_eq!(core.accent(), "emerald");
+
+        let again = Core::new(Vec::new());
+        again.load_preferences(path);
+        assert_eq!(again.accent(), "emerald");
+
+        core.set_accent("neon");
+        assert_eq!(core.accent(), "emerald");
+        assert_eq!(
+            serde_json::from_value::<Preferences>(json!({ "theme": "dark" }))
+                .unwrap()
+                .accent,
+            "mizar"
+        );
+    }
+
+    #[test]
+    fn appearance_observer_receives_valid_theme_and_accent() {
+        let core = Core::new(Vec::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_observer = Arc::clone(&seen);
+        core.install_appearance_observer(Arc::new(move |theme, accent| {
+            seen_observer
+                .lock()
+                .unwrap()
+                .push((theme.to_string(), accent.to_string()));
+        }));
+        core.set_theme("dark");
+        core.set_accent("emerald");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("dark".to_string(), "mizar".to_string()),
+                ("dark".to_string(), "emerald".to_string())
+            ]
+        );
     }
 
     #[async_trait]

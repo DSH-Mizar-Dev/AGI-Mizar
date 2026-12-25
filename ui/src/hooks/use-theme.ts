@@ -4,20 +4,27 @@ import { announce, onAnnouncement } from '@/lib/window-bus'
 import { shellAvailable, windowSetTheme } from '@/shell'
 import {
   applyTheme,
+  applyAccent,
   hasRetiredTheme,
   onSystemThemeChange,
   resolvedTheme,
   storeTheme,
+  storeAccent,
+  storedAccent,
   storedTheme,
+  type AccentPreference,
   type ThemePreference,
 } from '@/theme'
 
 export function useTheme(): {
   theme: ThemePreference
+  accent: AccentPreference
   resolvedTheme: 'light' | 'dark'
   chooseTheme: (next: ThemePreference) => void
+  chooseAccent: (next: AccentPreference) => void
 } {
   const [theme, setTheme] = useState<ThemePreference>(() => storedTheme())
+  const [accent, setAccent] = useState<AccentPreference>(() => storedAccent())
   const painted = useRef<ThemePreference | null>(null)
   const retiredOnce = useRef(false)
 
@@ -47,7 +54,33 @@ export function useTheme(): {
   useEffect(() => {
     return onAnnouncement((message) => {
       if (message.type === 'theme') setTheme(message.theme)
+      if (message.type === 'accent') setAccent(message.accent)
     })
+  }, [])
+
+  useEffect(() => {
+    applyAccent(accent)
+    storeAccent(accent)
+  }, [accent])
+
+  useEffect(() => {
+    const listener = (event: Event) => {
+      const detail = (event as CustomEvent<{ theme?: unknown; accent?: unknown }>).detail
+      if (detail?.theme === 'system' || detail?.theme === 'light' || detail?.theme === 'dark') {
+        setTheme(detail.theme)
+      }
+      if (
+        detail?.accent === 'mizar' ||
+        detail?.accent === 'indigo' ||
+        detail?.accent === 'emerald' ||
+        detail?.accent === 'coral' ||
+        detail?.accent === 'graphite'
+      ) {
+        setAccent(detail.accent)
+      }
+    }
+    window.addEventListener('mizar:appearance', listener)
+    return () => window.removeEventListener('mizar:appearance', listener)
   }, [])
 
   const chooseTheme = useCallback((next: ThemePreference) => {
@@ -56,5 +89,13 @@ export function useTheme(): {
     announce({ type: 'theme', theme: next })
   }, [])
 
-  return { theme, resolvedTheme: resolved, chooseTheme }
+  const chooseAccent = useCallback((next: AccentPreference) => {
+    setAccent(next)
+    storeAccent(next)
+    applyAccent(next)
+    void kernel.send({ op: 'set_accent', accent: next }).catch(() => {})
+    announce({ type: 'accent', accent: next })
+  }, [])
+
+  return { theme, accent, resolvedTheme: resolved, chooseTheme, chooseAccent }
 }

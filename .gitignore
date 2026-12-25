@@ -21,3 +21,8 @@ target-*/
 
 # Local experiment bundles (computer-use sessions build .app copies here).
 /build/
+
+native/macos/MizarSettingsMac/.build/
+native/windows/**/bin/
+native/windows/**/obj/
+native/linux/agi-settings-linux/target/

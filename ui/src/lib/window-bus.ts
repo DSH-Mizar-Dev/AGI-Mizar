@@ -1,8 +1,9 @@
-import type { ThemePreference } from '../theme'
+import type { AccentPreference, ThemePreference } from '../theme'
 
 /** What one window tells the others after it changed something they show. */
 export type WindowMessage =
   | { type: 'theme'; theme: ThemePreference }
+  | { type: 'accent'; accent: AccentPreference }
   | { type: 'account' }
   | { type: 'server' }
   | { type: 'state' }

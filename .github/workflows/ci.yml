@@ -59,6 +59,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Test cross-platform native settings core
+        run: dotnet test native/windows/MizarSettingsWin.Core.Tests/MizarSettingsWin.Core.Tests.csproj --configuration Release
+
       - name: Check out the shared state-frame fixture
         uses: actions/checkout@v4
         with:

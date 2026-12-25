@@ -10,6 +10,7 @@
 # Usage:
 #   scripts/package-linux.sh [--version X.Y.Z] [--beta N]
 #                            [--out DIR] [--skip-ui] [--skip-build]
+#                            [--skip-native-settings]
 #
 # --version defaults to Cargo.toml. Without --beta the artifacts are the formal
 # release (agi-mizar-<version>); --beta N (N a positive integer) builds the
@@ -47,6 +48,7 @@ BETA=""
 OUT_DIR="${AGI_MIZAR_OUT:-$REPO_ROOT/target/linux-package}"
 SKIP_UI=0
 SKIP_BUILD=0
+SKIP_NATIVE_SETTINGS=0
 
 beta_needs_number() {
   echo "package-linux: --beta needs a positive integer (e.g. --beta 1)" >&2
@@ -67,6 +69,7 @@ while [ "$#" -gt 0 ]; do
     --out) OUT_DIR="${2:?--out needs a directory}"; shift 2 ;;
     --skip-ui) SKIP_UI=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --skip-native-settings) SKIP_NATIVE_SETTINGS=1; shift ;;
     -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "package-linux: unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -114,6 +117,20 @@ fi
 [ -f ui/dist/index.html ] || { echo "package-linux: ui/dist is missing; run npm --prefix ui run build" >&2; exit 1; }
 [ -x "$BIN" ] || { echo "package-linux: no release daemon at $BIN" >&2; exit 1; }
 
+NATIVE_SETTINGS_BIN=""
+if [ "$SKIP_NATIVE_SETTINGS" = 0 ]; then
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gtk4 libadwaita-1; then
+    cargo build --release --manifest-path native/linux/agi-settings-linux/Cargo.toml
+    NATIVE_SETTINGS_BIN="$REPO_ROOT/native/linux/agi-settings-linux/target/release/agi-mizar-settings"
+    [ -x "$NATIVE_SETTINGS_BIN" ] || {
+      echo "package-linux: native settings build did not produce $NATIVE_SETTINGS_BIN" >&2
+      exit 1
+    }
+  else
+    echo "package-linux: GTK4/libadwaita development files are missing; skipping native settings (use --skip-native-settings to silence this warning)" >&2
+  fi
+fi
+
 # The .deb must not promise a glibc older than the binary actually needs: apt
 # would install it on a distro where the daemon then fails to start. Detect the
 # floor from what was built rather than hardcoding the maintainer's glibc.
@@ -135,6 +152,9 @@ fi
 install -m 0755 scripts/linux/agi-mizar-web.sh "$STAGE/scripts/linux/agi-mizar-web.sh"
 install -m 0755 scripts/linux/install-webui.sh "$STAGE/scripts/linux/install-webui.sh"
 install -m 0755 scripts/linux/smoke-test.sh "$STAGE/scripts/linux/smoke-test.sh"
+if [ -n "$NATIVE_SETTINGS_BIN" ]; then
+  install -m 0755 "$NATIVE_SETTINGS_BIN" "$STAGE/bin/agi-mizar-settings"
+fi
 install -m 0644 crates/agi-app/icons/128x128.png "$STAGE/share/icons/agi-mizar.png"
 install -m 0644 docs/linux.md "$STAGE/share/doc/linux.md"
 install -m 0644 LICENSE "$STAGE/LICENSE"
@@ -192,6 +212,9 @@ tar --owner=0 --group=0 -czf "$OUT_DIR/agi-mizar-$RELEASE_VERSION-linux-$ARCH.ta
 install -m 0755 "$BIN" "$DEB_ROOT/usr/lib/agi-mizar/agi-daemon"
 strip --strip-unneeded "$DEB_ROOT/usr/lib/agi-mizar/agi-daemon" 2>/dev/null || true
 install -m 0755 scripts/linux/agi-mizar-web.sh "$DEB_ROOT/usr/lib/agi-mizar/agi-mizar-web.sh"
+if [ -n "$NATIVE_SETTINGS_BIN" ]; then
+  install -m 0755 "$NATIVE_SETTINGS_BIN" "$DEB_ROOT/usr/lib/agi-mizar/agi-mizar-settings"
+fi
 install -m 0644 crates/agi-app/icons/128x128.png \
   "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps/agi-mizar.png"
 install -m 0644 docs/linux.md "$DEB_ROOT/usr/share/doc/agi-mizar/README.md"
@@ -234,6 +257,13 @@ Terminal=false
 Categories=Development;Utility;
 Keywords=AGI;Mizar;DSH;agent;Claude;
 StartupNotify=true
+Actions=Settings;
+
+[Desktop Action Settings]
+Name=Settings
+Comment=Open native settings
+Exec=/usr/bin/agi-mizar-web settings
+Icon=agi-mizar
 EOF
 
 cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
@@ -260,6 +290,7 @@ Installed-Size: $INSTALLED_SIZE
 Maintainer: AGI Mizar <noreply@shirazu-nagisa.com>
 Homepage: https://dsh-mizar.shirazu-nagisa.com
 Depends: libc6 (>= $GLIBC_MIN), libgcc-s1, curl
+Recommends: libgtk-4-1, libadwaita-1-0
 Description: AGI Mizar browser UI and headless kernel$DESCRIPTION_SUFFIX
  The same React UI and kernel used by the AGI Mizar desktop app, packaged
  as a per-user Linux Web UI. It registers a systemd user service and a

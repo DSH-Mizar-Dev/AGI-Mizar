@@ -107,6 +107,67 @@
   --shadow-float: 0 0 0 1px oklch(1 0 0 / 0.08), 0 16px 40px -8px oklch(0 0 0 / 0.6);
 }
 
+html[data-accent="mizar"] {
+  --primary: oklch(0.545 0.12 239.1);
+  --ring: oklch(0.545 0.12 239.1 / 0.5);
+  --sidebar-primary: oklch(0.545 0.12 239.1);
+  --sidebar-accent: oklch(0.545 0.12 239.1 / 0.14);
+  --sidebar-accent-foreground: oklch(0.47 0.11 239.1);
+  --heat-1: oklch(0.545 0.12 239.1 / 0.25);
+  --heat-2: oklch(0.545 0.12 239.1 / 0.45);
+  --heat-3: oklch(0.545 0.12 239.1 / 0.7);
+  --heat-4: oklch(0.545 0.12 239.1);
+}
+html[data-accent="indigo"] {
+  --primary: #5856d6;
+  --ring: oklch(0.55 0.2 277 / 0.5);
+  --sidebar-primary: #5856d6;
+  --sidebar-accent: oklch(0.55 0.2 277 / 0.14);
+  --sidebar-accent-foreground: #5856d6;
+  --heat-1: oklch(0.55 0.2 277 / 0.25);
+  --heat-2: oklch(0.55 0.2 277 / 0.45);
+  --heat-3: oklch(0.55 0.2 277 / 0.7);
+  --heat-4: #5856d6;
+}
+html[data-accent="emerald"] {
+  --primary: #0f8c6b;
+  --ring: oklch(0.58 0.14 164 / 0.5);
+  --sidebar-primary: #0f8c6b;
+  --sidebar-accent: oklch(0.58 0.14 164 / 0.14);
+  --sidebar-accent-foreground: #0f8c6b;
+  --heat-1: oklch(0.58 0.14 164 / 0.25);
+  --heat-2: oklch(0.58 0.14 164 / 0.45);
+  --heat-3: oklch(0.58 0.14 164 / 0.7);
+  --heat-4: #0f8c6b;
+}
+html[data-accent="coral"] {
+  --primary: #db594d;
+  --ring: oklch(0.62 0.18 25 / 0.5);
+  --sidebar-primary: #db594d;
+  --sidebar-accent: oklch(0.62 0.18 25 / 0.14);
+  --sidebar-accent-foreground: #db594d;
+  --heat-1: oklch(0.62 0.18 25 / 0.25);
+  --heat-2: oklch(0.62 0.18 25 / 0.45);
+  --heat-3: oklch(0.62 0.18 25 / 0.7);
+  --heat-4: #db594d;
+}
+html[data-accent="graphite"] {
+  --primary: #5c6470;
+  --ring: oklch(0.52 0.02 260 / 0.5);
+  --sidebar-primary: #5c6470;
+  --sidebar-accent: oklch(0.52 0.02 260 / 0.14);
+  --sidebar-accent-foreground: #5c6470;
+  --heat-1: oklch(0.52 0.02 260 / 0.25);
+  --heat-2: oklch(0.52 0.02 260 / 0.45);
+  --heat-3: oklch(0.52 0.02 260 / 0.7);
+  --heat-4: #5c6470;
+}
+html.dark[data-accent="mizar"] { --primary: #38bdf8; --sidebar-primary: #38bdf8; --ring: oklch(0.76 0.13 236 / 0.45); }
+html.dark[data-accent="indigo"] { --primary: #a5a3ff; --sidebar-primary: #a5a3ff; --ring: oklch(0.78 0.14 277 / 0.45); }
+html.dark[data-accent="emerald"] { --primary: #45d6a7; --sidebar-primary: #45d6a7; --ring: oklch(0.78 0.13 164 / 0.45); }
+html.dark[data-accent="coral"] { --primary: #ff9587; --sidebar-primary: #ff9587; --ring: oklch(0.78 0.14 25 / 0.45); }
+html.dark[data-accent="graphite"] { --primary: #c5c9d0; --sidebar-primary: #c5c9d0; --ring: oklch(0.82 0.02 260 / 0.45); }
+
 /* Windows and Linux: no traffic lights to make room for, and their own faces. */
 html[data-platform="windows"],
 html[data-platform="linux"] {

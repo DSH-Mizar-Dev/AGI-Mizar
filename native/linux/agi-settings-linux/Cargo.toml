@@ -1,0 +1,27 @@
+[package]
+name = "agi-settings-linux"
+version = "0.3.2"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "agi-mizar-settings"
+path = "src/main.rs"
+
+[features]
+default = ["gtk"]
+gtk = ["dep:gtk4", "dep:libadwaita"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+gtk4 = { version = "0.9", features = ["v4_12"], optional = true }
+libadwaita = { version = "0.7", features = ["v1_5"], optional = true }
+

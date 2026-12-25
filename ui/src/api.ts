@@ -593,6 +593,7 @@ export type Command =
   | { op: 'pairing'; refresh: boolean }
   | { op: 'usage_overview' }
   | { op: 'set_theme'; theme: 'system' | 'light' | 'dark' }
+  | { op: 'set_accent'; accent: 'mizar' | 'indigo' | 'emerald' | 'coral' | 'graphite' }
   | { op: 'relay_status' }
   | { op: 'server_prefs' }
   | { op: 'set_server_prefs'; mode: ServerMode; origin: string; pin?: string }

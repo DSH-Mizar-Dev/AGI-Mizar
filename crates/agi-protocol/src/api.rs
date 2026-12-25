@@ -634,6 +634,8 @@ pub enum Command {
     },
     /// Remember the window's appearance across launches.
     SetTheme { theme: String },
+    /// Remember the window's accent colour across launches.
+    SetAccent { accent: String },
 
     /// Whether this window's tunnel to the relay is up.
     RelayStatus,

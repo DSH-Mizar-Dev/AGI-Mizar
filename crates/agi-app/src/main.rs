@@ -61,6 +61,7 @@ mod updates;
 use std::sync::{Arc, OnceLock};
 
 use agi_boot::{boot, BootConfig};
+use tauri::Manager;
 
 /// The Dock's mark, drawn from the same two images the bundle carries.
 ///
@@ -135,6 +136,114 @@ fn install_icon_provider(core: &std::sync::Arc<agi_core::Core>, handle: tauri::A
                 .flatten()
         });
     core.install_icon_provider(provider);
+}
+
+struct AppShellBridge {
+    handle: tauri::AppHandle,
+}
+
+fn bridge_shell_settings(settings: shell::ShellSettings) -> agi_core::ShellSettingsDto {
+    agi_core::ShellSettingsDto {
+        launch_at_login: settings.launch_at_login,
+        show_dock_icon: settings.show_dock_icon,
+        tray_menu_only: settings.tray_menu_only,
+        available: true,
+    }
+}
+
+fn bridge_update_info(info: updates::UpdateInfo) -> agi_core::UpdateInfoDto {
+    agi_core::UpdateInfoDto {
+        current: info.current,
+        latest: info.latest,
+        available: info.available,
+        installable: info.installable,
+        release_url: info.release_url,
+        error_code: info.error_code,
+        error: info.error,
+        supported: true,
+    }
+}
+
+#[async_trait::async_trait]
+impl agi_core::ShellBridge for AppShellBridge {
+    async fn settings(&self) -> Result<agi_core::ShellSettingsDto, String> {
+        Ok(bridge_shell_settings(shell::current()))
+    }
+
+    async fn update_settings(
+        &self,
+        patch: agi_core::ShellSettingsPatchDto,
+    ) -> Result<agi_core::ShellSettingsDto, String> {
+        let current = shell::current();
+        let changed = shell::ShellSettings {
+            launch_at_login: patch.launch_at_login.unwrap_or(current.launch_at_login),
+            show_dock_icon: patch.show_dock_icon.unwrap_or(current.show_dock_icon),
+            tray_menu_only: patch.tray_menu_only.unwrap_or(current.tray_menu_only),
+        };
+        shell::update(&self.handle, changed).map(bridge_shell_settings)
+    }
+
+    async fn update_info(&self) -> agi_core::UpdateInfoDto {
+        bridge_update_info(updates::state(&self.handle))
+    }
+
+    async fn check_updates(&self) -> agi_core::UpdateInfoDto {
+        bridge_update_info(updates::check(self.handle.clone()).await)
+    }
+
+    async fn install_update(&self) -> Result<(), String> {
+        updates::install(self.handle.clone()).await
+    }
+}
+
+fn install_shell_bridge(core: &Arc<agi_core::Core>, handle: tauri::AppHandle) {
+    core.install_shell_bridge(Arc::new(AppShellBridge { handle }));
+}
+
+fn install_appearance_observer(core: &Arc<agi_core::Core>, handle: tauri::AppHandle) {
+    let observer: agi_core::AppearanceObserver = Arc::new(move |theme, accent| {
+        let theme = if agi_core::valid_theme(theme) {
+            theme.to_string()
+        } else {
+            "system".to_string()
+        };
+        let accent = if agi_core::valid_accent(accent) {
+            accent.to_string()
+        } else {
+            "mizar".to_string()
+        };
+        let handle_for_main_thread = handle.clone();
+        let posted = handle.run_on_main_thread(move || {
+            #[cfg(target_os = "macos")]
+            {
+                dock_icon::follow(&theme);
+                settings_window::sync_appearance(&theme, &accent);
+            }
+            #[cfg(windows)]
+            settings_window::sync_appearance(&theme, &accent);
+
+            if let Some(window) = handle_for_main_thread.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                let _ = window.set_theme(crate::tray::window_theme(&theme));
+                let script = format!(
+                    "window.dispatchEvent(new CustomEvent('mizar:appearance', {{ detail: {{ theme: '{}', accent: '{}' }} }}))",
+                    theme, accent
+                );
+                let _ = window.eval(script);
+            }
+            if let Some(window) = handle_for_main_thread.get_webview_window("tray-panel") {
+                #[cfg(target_os = "macos")]
+                let _ = window.set_theme(crate::tray::window_theme(&theme));
+                let script = format!(
+                    "window.dispatchEvent(new CustomEvent('mizar:appearance', {{ detail: {{ theme: '{}', accent: '{}' }} }}))",
+                    theme, accent
+                );
+                let _ = window.eval(script);
+            }
+        });
+        let _ = posted;
+    });
+    core.install_appearance_observer(observer);
 }
 
 /// The narrowest the window may get: the 256-point sidebar plus a 704-point
@@ -334,10 +443,10 @@ fn attach_kernel(
     // it) has been fetched.
     let url = format!("{kernel_url}&platform={}", agi_platform::platform());
 
-    // Only the main window shows a material; the tray page and the settings
-    // window are opaque and keep the plain URL.
+    // The settings window uses the same native material as the main window.
     let main_url = format!("{url}&material={}", material::main_window_material());
-    settings_window::remember_url(&url);
+    settings_window::remember_url(&main_url);
+    settings_window::remember_core(core);
 
     let window = app
         .get_webview_window("main")
@@ -685,6 +794,8 @@ fn main() {
                 install_icon_provider(&booted.core, handle.clone());
                 kernel::remember(booted.api_port, booted.api_token.clone());
                 let core = Arc::clone(&booted.core);
+                install_shell_bridge(&core, handle.clone());
+                install_appearance_observer(&core, handle.clone());
                 let url = booted.window_url();
                 let _ = KERNEL.set(Arc::clone(&core));
                 // The kernel lives as long as the process: dropping it when this
@@ -765,6 +876,9 @@ fn main() {
                     let _ = settings_window::open(app, None);
                 }
                 "close" => {
+                    if settings_window::close_if_focused(app) {
+                        return;
+                    }
                     if let Some(window) = app.get_webview_window(settings_window::LABEL) {
                         if window.is_focused().unwrap_or(false) {
                             let _ = window.close();
@@ -803,6 +917,7 @@ fn main() {
         // to stop the model runner explicitly or it stays resident with a
         // gigabyte of weights loaded.
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            settings_window::close(_app);
             // The quit animation is drawn from the icon the app last set.
             // Repaint it for the theme we actually have before the process
             // goes away, so leaving does not flash the other tile.

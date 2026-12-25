@@ -52,7 +52,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::Core;
+use crate::{Core, ShellSettingsPatchDto};
 
 /// How many frames may queue in each direction on a WebSocket.
 const CHANNEL_DEPTH: usize = 64;
@@ -131,6 +131,20 @@ pub async fn bind(
         .route("/api/v1/state", get(state_handler))
         .route("/api/v1/command", post(command_handler))
         .route("/api/v1/events", get(events_handler))
+        .route("/api/v1/preferences", get(preferences_handler))
+        .route(
+            "/api/v1/shell/settings",
+            get(shell_settings_get_handler).post(shell_settings_post_handler),
+        )
+        .route("/api/v1/shell/update", get(shell_update_handler))
+        .route(
+            "/api/v1/shell/update/check",
+            post(shell_update_check_handler),
+        )
+        .route(
+            "/api/v1/shell/update/install",
+            post(shell_update_install_handler),
+        )
         .route("/dsh", get(dsh_handler))
         .route("/hooks/claude/:event", post(hook_handler));
 
@@ -289,6 +303,126 @@ const PLACEHOLDER_PAGE: &str = r#"<!doctype html>
   setInterval(draw, 2000);
 </script>
 "#;
+
+async fn preferences_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    Json(json!({
+        "theme": app.core.theme(),
+        "accent": app.core.accent(),
+    }))
+    .into_response()
+}
+
+async fn shell_settings_get_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    let Some(bridge) = app.core.shell_bridge() else {
+        return Json(json!({
+            "launch_at_login": false,
+            "show_dock_icon": true,
+            "tray_menu_only": false,
+            "available": false,
+        }))
+        .into_response();
+    };
+    match bridge.settings().await {
+        Ok(settings) => Json(settings).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn shell_settings_post_handler(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(patch): Json<ShellSettingsPatchDto>,
+) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    let Some(bridge) = app.core.shell_bridge() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "ok": false, "error": "shell bridge unavailable", "available": false })),
+        )
+            .into_response();
+    };
+    match bridge.update_settings(patch).await {
+        Ok(settings) => Json(settings).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn shell_update_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    let Some(bridge) = app.core.shell_bridge() else {
+        return Json(json!({
+            "current": env!("CARGO_PKG_VERSION"),
+            "latest": null,
+            "available": false,
+            "installable": false,
+            "release_url": null,
+            "error_code": null,
+            "error": null,
+            "supported": false,
+        }))
+        .into_response();
+    };
+    Json(bridge.update_info().await).into_response()
+}
+
+async fn shell_update_check_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    let Some(bridge) = app.core.shell_bridge() else {
+        return Json(json!({
+            "current": env!("CARGO_PKG_VERSION"),
+            "latest": null,
+            "available": false,
+            "installable": false,
+            "release_url": null,
+            "error_code": null,
+            "error": null,
+            "supported": false,
+        }))
+        .into_response();
+    };
+    Json(bridge.check_updates().await).into_response()
+}
+
+async fn shell_update_install_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &app.api_token) {
+        return unauthorized();
+    }
+    let Some(bridge) = app.core.shell_bridge() else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({ "ok": false, "error": "shell bridge unavailable", "available": false })),
+        )
+            .into_response();
+    };
+    match bridge.install_update().await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
 
 async fn state_handler(State(app): State<AppState>, headers: HeaderMap) -> Response {
     if !authorized(&headers, &app.api_token) {
@@ -1010,6 +1144,57 @@ mod tests {
         assert_eq!(local_next(Some("https://evil.example")), "/");
         assert_eq!(local_next(Some("/bad\npath")), "/");
         assert_eq!(local_next(Some("/bad\\path")), "/");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn preferences_and_shell_routes_require_authorization_and_degrade_without_bridge() {
+        let dsh = DshEngine::new("plugin-token");
+        let core = Core::new(vec![dsh.clone() as Arc<dyn agi_engine::Engine>]);
+        core.set_theme("dark");
+        core.set_accent("coral");
+        let app = AppState {
+            core,
+            dsh,
+            claude: None,
+            api_token: Arc::new("ui-token".to_string()),
+            plugin_token: Arc::new("plugin-token".to_string()),
+            hook_token: Arc::new("hook-token".to_string()),
+            tool_token: Arc::new("tool-token".to_string()),
+            watchers: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let unauthorized = preferences_handler(State(app.clone()), HeaderMap::new()).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer ui-token"),
+        );
+        let preferences = preferences_handler(State(app.clone()), headers.clone()).await;
+        assert_eq!(preferences.status(), StatusCode::OK);
+        let body = response_json(preferences).await;
+        assert_eq!(body["theme"], "dark");
+        assert_eq!(body["accent"], "coral");
+
+        let shell = shell_settings_get_handler(State(app.clone()), headers.clone()).await;
+        assert_eq!(shell.status(), StatusCode::OK);
+        let body = response_json(shell).await;
+        assert_eq!(body["available"], false);
+
+        let patch = shell_settings_post_handler(
+            State(app.clone()),
+            headers.clone(),
+            Json(ShellSettingsPatchDto::default()),
+        )
+        .await;
+        assert_eq!(patch.status(), StatusCode::NOT_IMPLEMENTED);
+
+        let update = shell_update_handler(State(app), headers).await;
+        assert_eq!(update.status(), StatusCode::OK);
+        let body = response_json(update).await;
+        assert_eq!(body["supported"], false);
     }
 
     #[cfg(target_os = "macos")]

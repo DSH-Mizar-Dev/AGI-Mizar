@@ -1,4 +1,89 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn emit_swift_sources(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                emit_swift_sources(&path);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("swift") {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+}
+
+fn build_macos_swift_settings() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
+    );
+    let package = manifest_dir.join("../../native/macos/MizarSettingsMac");
+    let package = package
+        .canonicalize()
+        .expect("MizarSettingsMac package exists");
+    println!(
+        "cargo:rerun-if-changed={}",
+        package.join("Package.swift").display()
+    );
+    emit_swift_sources(&package.join("Sources"));
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let scratch = out_dir.join("swift-build");
+    let profile = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        "release"
+    } else {
+        "debug"
+    };
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let triple = match arch.as_str() {
+        "aarch64" => "arm64-apple-macosx12.0",
+        "x86_64" => "x86_64-apple-macosx12.0",
+        other => panic!("unsupported MizarSettingsMac architecture: {other}"),
+    };
+
+    let status = Command::new("swift")
+        .arg("build")
+        .arg("--package-path")
+        .arg(&package)
+        .arg("--scratch-path")
+        .arg(&scratch)
+        .arg("--configuration")
+        .arg(profile)
+        .arg("--triple")
+        .arg(triple)
+        .arg("--product")
+        .arg("MizarSettingsMac")
+        .status()
+        .expect("swift build is available on macOS");
+    assert!(status.success(), "MizarSettingsMac Swift build failed");
+
+    let library_dirs = [
+        scratch.join(triple).join(profile),
+        scratch.join(profile),
+        scratch.join("arm64-apple-macosx12.0").join(profile),
+        scratch.join("x86_64-apple-macosx12.0").join(profile),
+    ];
+    for dir in library_dirs {
+        if dir.join("libMizarSettingsMac.a").exists() {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            break;
+        }
+    }
+    println!("cargo:rustc-link-lib=static=MizarSettingsMac");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=SwiftUI");
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Combine");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
+    println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+}
 
 /// On a clean Windows checkout `cargo clippy` / `cargo test` compile in the
 /// debug profile without the bundled resources, and tauri-build rejects a
@@ -28,5 +113,6 @@ fn ensure_windows_debug_resources() {
 
 fn main() {
     ensure_windows_debug_resources();
+    build_macos_swift_settings();
     tauri_build::build()
 }

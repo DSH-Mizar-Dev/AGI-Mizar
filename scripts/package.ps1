@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build the Windows installers: hook shim resource, llama.cpp runtime, NSIS (or MSI).
 
@@ -23,8 +23,9 @@
         the installer, so overrides are written that turn
         bundle.createUpdaterArtifacts off for local builds; -WithUpdater turns
         that off the other way and requires the key.
-      - Authenticode (the Windows / SmartScreen signature) is applied by this
-        script after the bundles are written, with signtool:
+      - Authenticode (the Windows / SmartScreen signature) is applied with
+        signtool: the native settings sidecar is signed before bundling so its
+        embedded copy is signed, and installers are signed after the bundles:
         -PfxPath/-PfxPassword (a .pfx file) or -Thumbprint (a certificate in
         CurrentUser\My or LocalMachine\My); -TimestampUrl adds an RFC 3161
         timestamp. Signed installers are then verified with signtool verify /pa
@@ -112,6 +113,8 @@ param(
     [string]$Proxy,
     [switch]$WithUpdater,
     [switch]$Force,
+    [switch]$SkipNativeSettings,
+    [switch]$RequireNativeSettings,
     [string]$PfxPath,
     [string]$PfxPassword,
     [string]$Thumbprint,
@@ -126,6 +129,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # The script can be invoked from any directory; cargo and the Tauri CLI both
 # resolve the project relative to the current one, so pin it to the repo root.
 Set-Location -LiteralPath $root
+if ($SkipNativeSettings -and $RequireNativeSettings) {
+    throw '-SkipNativeSettings and -RequireNativeSettings cannot be combined'
+}
 $resourcesDir = Join-Path $root 'crates/agi-app/resources'
 $shimResource = Join-Path $resourcesDir 'agi-mizar-hook.exe'
 $llamaDir = Join-Path $resourcesDir 'bin'
@@ -212,8 +218,11 @@ foreach ($bundle in $bundleList) {
 }
 Write-Host ("bundles: {0}" -f ($bundleList -join ','))
 
-# Authenticode request: validated before the compile (a wrong PFX path must not
-# cost a five-minute build), applied after the bundles exist.
+try {
+    $tempSignDir = $null
+    $tempCert = $null
+# Authenticode request: validate before compiling; sign the sidecar before
+# bundling and the installers after they have been written.
 $signMode = 'none'
 $signState = @{ Mode = 'none'; Pfx = $null; Password = $null; Thumb = $null; Machine = $false }
 $signTool = $null
@@ -316,6 +325,28 @@ $remoteResource = Join-Path $llamaDir 'agi-remote.exe'
 Copy-Item -Path $remoteBuilt -Destination $remoteResource -Force
 Write-Host ("agi-remote: {0} ({1:N0} KiB)" -f $remoteResource, ((Get-Item $remoteResource).Length / 1KB))
 
+# 2c. WinUI 3 native settings sidecar. Stubbed builds remain usable without
+#     the .NET SDK; release automation can require the sidecar explicitly.
+Step 'winui3 native settings'
+$settingsOutput = Join-Path $llamaDir 'settings'
+$settingsExe = Join-Path $settingsOutput 'agi-mizar-settings.exe'
+if ($SkipNativeSettings) {
+    Note 'native WinUI 3 settings sidecar skipped by -SkipNativeSettings'
+} elseif (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    if ($RequireNativeSettings) { Fail 'dotnet is required by -RequireNativeSettings but was not found on PATH' }
+    Note 'dotnet was not found; skipping native WinUI 3 settings sidecar'
+} else {
+    New-Item -ItemType Directory -Force -Path $settingsOutput | Out-Null
+    $settingsProject = Join-Path $root 'native/windows/MizarSettingsWin/MizarSettingsWin.csproj'
+    & dotnet publish $settingsProject -c Release -r win-x64 --self-contained true `
+        -p:WindowsAppSDKSelfContained=true -p:Platform=x64 -o $settingsOutput
+    if ($LASTEXITCODE -ne 0) { Fail "dotnet publish WinUI 3 settings failed (exit $LASTEXITCODE)" }
+    if (-not (Test-Path -LiteralPath $settingsExe)) {
+        Fail "expected $settingsExe after WinUI 3 publish"
+    }
+    Write-Host ("native settings: {0} ({1:N0} KiB)" -f $settingsExe, ((Get-Item $settingsExe).Length / 1KB))
+}
+
 # 3. Signing prerequisites, reported rather than assumed.
 Step 'signing'
 $configArgs = @()
@@ -332,6 +363,60 @@ if (-not $hasUpdaterKey) {
     Write-Host "updater: disabled for this build via --config $overridePath"
 } else {
     Write-Host 'updater: signing key present - updater artifacts will be produced'
+}
+
+if ($signMode -eq 'selfsigned') {
+    Write-Host ''
+    Write-Host '== self-signed test certificate'
+    $tempSignDir = Join-Path ([System.IO.Path]::GetTempPath()) ('agi-mizar-sign-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tempSignDir | Out-Null
+    $password = [guid]::NewGuid().ToString('N')
+    $secure = ConvertTo-SecureString -String $password -AsPlainText -Force
+    $tempCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=AGI Mizar Test Signing' `
+        -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyLength 2048 `
+        -KeyAlgorithm RSA -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(1)
+    $pfx = Join-Path $tempSignDir 'agi-mizar-test.pfx'
+    $cer = Join-Path $tempSignDir 'agi-mizar-test.cer'
+    Export-PfxCertificate -Cert $tempCert -FilePath $pfx -Password $secure | Out-Null
+    Export-Certificate -Cert $tempCert -FilePath $cer | Out-Null
+    Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\CurrentUser\TrustedPeople' | Out-Null
+    Write-Host ("certificate: {0}" -f $tempCert.Thumbprint)
+    Write-Host 'expected: signature is intact; the self-signed chain is not a trusted root'
+    $signState = @{ Mode = 'pfx'; Pfx = $pfx; Password = $password; Thumb = $null; Machine = $false }
+}
+
+if ($signMode -ne 'none' -and (Test-Path -LiteralPath $settingsExe)) {
+    $settingsSignArgs = @('sign', '/fd', 'SHA256')
+    if ($signState.Mode -eq 'thumbprint') {
+        $settingsSignArgs += @('/sha1', $signState.Thumb)
+        if ($signState.Machine) { $settingsSignArgs += '/sm' }
+    } else {
+        $settingsSignArgs += @('/f', $signState.Pfx)
+        if ($signState.Password) { $settingsSignArgs += @('/p', $signState.Password) }
+    }
+    if ($TimestampUrl) { $settingsSignArgs += @('/tr', $TimestampUrl, '/td', 'SHA256') }
+    $settingsSignArgs += $settingsExe
+    $settingsSignOutput = & $signTool @settingsSignArgs 2>&1
+    $settingsSignCode = $LASTEXITCODE
+    $settingsSignOutput | ForEach-Object { Write-Host ("  {0}" -f $_) }
+    if ($settingsSignCode -ne 0) {
+        Fail ("signtool failed to sign native settings before bundling (exit {0})" -f $settingsSignCode)
+    }
+    $settingsSignature = Get-AuthenticodeSignature -FilePath $settingsExe
+    if (-not $settingsSignature.SignerCertificate) {
+        Fail 'native settings sidecar has no Authenticode signer after signing'
+    }
+    $expectedSettingsThumb = if ($tempCert) { $tempCert.Thumbprint } elseif ($signState.Mode -eq 'thumbprint') { $signState.Thumb } else { $null }
+    if ($expectedSettingsThumb -and $settingsSignature.SignerCertificate.Thumbprint -ne $expectedSettingsThumb) {
+        Fail 'native settings sidecar was signed by an unexpected certificate'
+    }
+    $settingsVerifyOutput = & $signTool verify /pa /v $settingsExe 2>&1
+    $settingsVerifyCode = $LASTEXITCODE
+    if ($settingsVerifyCode -ne 0 -and $settingsSignature.Status -notin @('UnknownError', 'NotTrusted')) {
+        $settingsVerifyOutput | Select-Object -Last 6 | ForEach-Object { Write-Host ("  {0}" -f $_) }
+        Fail 'native settings Authenticode verification failed'
+    }
+    Write-Host ("native settings signed before bundling: {0}" -f $settingsSignature.Status)
 }
 
 # 4. Build. The Tauri CLI is npm, not cargo: package.sh's `cargo tauri` has no
@@ -384,55 +469,28 @@ if ($exitCode -ne 0) {
     Note ("tauri build exited {0}, but installer(s) exist - treating them as the result (usually a missing updater/metadata signature)" -f $exitCode)
 }
 
-foreach ($artifact in ($artifacts | Sort-Object LastWriteTime)) {
+$signTargets = @($artifacts)
+if (Test-Path -LiteralPath $settingsExe) {
+    $signTargets += Get-Item -LiteralPath $settingsExe
+}
+foreach ($artifact in ($signTargets | Sort-Object LastWriteTime)) {
     $hash = Get-FileSha256 $artifact.FullName
     Write-Host ''
-    Write-Host ("installer: {0}" -f $artifact.FullName)
+    $artifactLabel = if ($artifact.Name -eq 'agi-mizar-settings.exe') { 'native settings' } else { 'installer' }
+    Write-Host ("{0}: {1}" -f $artifactLabel, $artifact.FullName)
     Write-Host ("  size    {0:N1} MiB" -f ($artifact.Length / 1MB))
     Write-Host ("  sha256  {0}" -f $hash)
     Write-Host ("  built   {0}" -f $artifact.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
 }
 
-# 6. Authenticode. Signing after the bundle exists covers everything the
-#    installer will write out, and it is the signature SmartScreen looks at.
-#    Failing here is deliberate: being asked to sign and then quietly shipping an
-#    unsigned installer is the worst possible outcome.
+# 6. Authenticode. The sidecar was signed before bundling; signing the installers
+#    here applies the signature SmartScreen checks. Failing is deliberate: being
+#    asked to sign and quietly shipping an unsigned installer is unacceptable.
 Step 'authenticode'
-$tempSignDir = $null
-$tempCert = $null
-try {
     if ($signMode -eq 'none') {
         Note 'no Authenticode signing requested: installers stay unsigned and SmartScreen warns on first run'
         Note 'local signing: -PfxPath/-PfxPassword or -Thumbprint; -SelfSigned exercises the pipeline without a certificate'
     } else {
-        if ($signMode -eq 'selfsigned') {
-            Write-Host ''
-            Write-Host '== self-signed test certificate'
-            $tempSignDir = Join-Path ([System.IO.Path]::GetTempPath()) ('agi-mizar-sign-' + [guid]::NewGuid().ToString('N'))
-            New-Item -ItemType Directory -Force -Path $tempSignDir | Out-Null
-            $password = [guid]::NewGuid().ToString('N')
-            $secure = ConvertTo-SecureString -String $password -AsPlainText -Force
-            $tempCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=AGI Mizar Test Signing' `
-                -CertStoreLocation 'Cert:\CurrentUser\My' -HashAlgorithm SHA256 -KeyLength 2048 `
-                -KeyAlgorithm RSA -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(1)
-            $pfx = Join-Path $tempSignDir 'agi-mizar-test.pfx'
-            $cer = Join-Path $tempSignDir 'agi-mizar-test.cer'
-            Export-PfxCertificate -Cert $tempCert -FilePath $pfx -Password $secure | Out-Null
-            Export-Certificate -Cert $tempCert -FilePath $cer | Out-Null
-            # TrustedPeople imports silently. CurrentUser\Root would make
-            # Get-AuthenticodeSignature report Valid, but installing a root
-            # raises an interactive consent dialog that would hang CI, so this
-            # test cannot establish chain trust unattended - see docs/windows.md.
-            Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\CurrentUser\TrustedPeople' | Out-Null
-            Write-Host ("certificate: {0}" -f $tempCert.Thumbprint)
-            Write-Host ("subject:     {0}" -f $tempCert.Subject)
-            Write-Host 'trust:       imported into CurrentUser\TrustedPeople (removed again before exit)'
-            Write-Host 'expected:    signature applied and intact; Get-AuthenticodeSignature says UnknownError'
-            Write-Host '             because a self-signed certificate is not a trusted root. Only a'
-            Write-Host '             CA-issued certificate becomes Valid and SmartScreen-ready.'
-            $signState = @{ Mode = 'pfx'; Pfx = $pfx; Password = $password; Thumb = $null; Machine = $false }
-        }
-
         if ($tempCert) {
             $expectedThumb = $tempCert.Thumbprint
         } elseif ($signState.Mode -eq 'thumbprint') {

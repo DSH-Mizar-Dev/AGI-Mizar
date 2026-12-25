@@ -7,6 +7,7 @@
  */
 
 export type ThemePreference = 'system' | 'light' | 'dark'
+export type AccentPreference = 'mizar' | 'indigo' | 'emerald' | 'coral' | 'graphite'
 
 /** The appearances a person can pick, in the order the picker lists them. */
 export const THEMES: { value: ThemePreference; label: string }[] = [
@@ -15,9 +16,13 @@ export const THEMES: { value: ThemePreference; label: string }[] = [
   { value: 'dark', label: '深色' },
 ]
 
+export const ACCENTS: AccentPreference[] = ['mizar', 'indigo', 'emerald', 'coral', 'graphite']
+
 const STORAGE_KEY = 'agi-mizar.theme'
+const ACCENT_STORAGE_KEY = 'agi-mizar.accent'
 const DARK_QUERY = '(prefers-color-scheme: dark)'
 const RETIRED = 'oled'
+const ACCENT_VALUES: readonly AccentPreference[] = ACCENTS
 
 /** A stored value, read the way this version understands it: the retired
  * 1-Bit choice was a dark window, so it comes back as dark. */
@@ -98,6 +103,27 @@ export function storedTheme(): ThemePreference {
 export function storeTheme(preference: ThemePreference): void {
   if (preference === 'system') localStorage.removeItem(STORAGE_KEY)
   else localStorage.setItem(STORAGE_KEY, preference)
+}
+
+export function applyAccent(accent: AccentPreference): void {
+  document.documentElement.dataset.accent =
+    ACCENT_VALUES.includes(accent) ? accent : 'mizar'
+}
+
+export function storedAccent(): AccentPreference {
+  const stored = localStorage.getItem(ACCENT_STORAGE_KEY)
+  if (ACCENT_VALUES.includes(stored as AccentPreference)) {
+    return stored as AccentPreference
+  }
+  const fromUrl = new URLSearchParams(window.location.search).get('accent')
+  if (ACCENT_VALUES.includes(fromUrl as AccentPreference)) {
+    return fromUrl as AccentPreference
+  }
+  return 'mizar'
+}
+
+export function storeAccent(accent: AccentPreference): void {
+  localStorage.setItem(ACCENT_STORAGE_KEY, ACCENT_VALUES.includes(accent) ? accent : 'mizar')
 }
 
 /** Call `listener` when the system appearance changes, if it does. */
