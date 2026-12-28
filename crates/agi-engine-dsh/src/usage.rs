@@ -71,7 +71,7 @@ pub fn token_usage(value: Option<&Value>) -> Option<TokenUsage> {
 pub fn cache_hit(usage: &TokenUsage) -> Option<CacheHit> {
     let billed = usage.billed_input_tokens;
     Some(CacheHit {
-        ratio: (billed > 0).then(|| usage.cache_read_tokens as f64 / billed as f64),
+        ratio: (billed > 0).then_some(usage.cache_read_tokens as f64 / billed as f64),
         display_percent: format_cache_hit_percent(usage.cache_read_tokens, billed),
     })
 }
