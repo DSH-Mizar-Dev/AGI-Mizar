@@ -61,7 +61,11 @@ pub struct StateSnapshot {
     pub narrator: NarratorPrefs,
     #[serde(rename = "appUpdate", default, skip_serializing_if = "Option::is_none")]
     pub app_update: Option<AppUpdateView>,
-    #[serde(rename = "modelCheck", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "modelCheck",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_check: Option<ModelCheckView>,
     #[serde(rename = "skippedUpdates", default)]
     pub skipped_updates: SkippedUpdates,
@@ -1093,33 +1097,65 @@ pub struct ApiError {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiEvent {
     /// A session appeared or its summary changed.
-    SessionUpdated { session: Session },
+    SessionUpdated {
+        session: Session,
+    },
     /// A session is gone (archived, deleted, or its engine disconnected).
-    SessionRemoved { session: SessionKey },
+    SessionRemoved {
+        session: SessionKey,
+    },
     /// One new record in a session.
-    RecordAppended { session: SessionKey, record: Record },
+    RecordAppended {
+        session: SessionKey,
+        record: Record,
+    },
     /// An agent is waiting on the operator.
-    InteractionRequested { interaction: Interaction },
+    InteractionRequested {
+        interaction: Interaction,
+    },
     /// An interaction was answered or withdrawn, wherever it was answered.
-    InteractionResolved { id: String },
+    InteractionResolved {
+        id: String,
+    },
     /// An engine connected, disconnected, or changed its detail.
-    EngineStatus { status: EngineStatus },
+    EngineStatus {
+        status: EngineStatus,
+    },
     /// A model download moved; sent throttled, so a 1 GB download is not a
     /// thousand frames a second.
-    ModelProgress { download: DownloadView },
+    ModelProgress {
+        download: DownloadView,
+    },
     /// The model set or its sidecar changed in a way worth redrawing.
-    ModelChanged { model: ModelView },
+    ModelChanged {
+        model: ModelView,
+    },
     /// The first-run guide was finished or re-armed.
-    OnboardingChanged { done: bool },
+    OnboardingChanged {
+        done: bool,
+    },
     /// The DSH helper plugin's version, or npm's newest, changed.
-    DshPluginChanged { plugin: DshPluginView },
+    DshPluginChanged {
+        plugin: DshPluginView,
+    },
     /// Something the operator should see but that is not an error.
-    Notice { level: String, message: String },
+    Notice {
+        level: String,
+        message: String,
+    },
     /// The narrative-judge preference changed. Carries the view, never the key.
-    NarratorPrefsChanged { narrator: NarratorPrefs },
-    AppUpdateChanged { update: AppUpdateView },
-    ModelCheckChanged { check: ModelCheckView },
-    SkippedUpdatesChanged { skipped: SkippedUpdates },
+    NarratorPrefsChanged {
+        narrator: NarratorPrefs,
+    },
+    AppUpdateChanged {
+        update: AppUpdateView,
+    },
+    ModelCheckChanged {
+        check: ModelCheckView,
+    },
+    SkippedUpdatesChanged {
+        skipped: SkippedUpdates,
+    },
 }
 
 #[cfg(test)]

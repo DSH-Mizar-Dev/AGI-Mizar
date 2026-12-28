@@ -8,7 +8,6 @@ use std::ffi::CString;
 use std::sync::{Arc, OnceLock};
 
 use agi_core::Core;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(windows)]
 use std::{
     io::Write,
@@ -16,6 +15,7 @@ use std::{
     process::{Child, Command},
     sync::Mutex,
 };
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 /// The window's label, which the capabilities name.
 pub const LABEL: &str = "settings";
@@ -68,11 +68,9 @@ fn open_native_windows_settings(tab: Option<&str>, core: &Arc<Core>) -> bool {
     let Some(exe_dir) = exe_dir else {
         return false;
     };
-    let Some(settings_exe) = resolve_windows_settings_exe(
-        override_path.as_deref(),
-        exe_dir,
-        Path::is_file,
-    ) else {
+    let Some(settings_exe) =
+        resolve_windows_settings_exe(override_path.as_deref(), exe_dir, Path::is_file)
+    else {
         return false;
     };
     let Some(page_url) = PAGE_URL.get() else {
@@ -159,7 +157,9 @@ fn open_native_windows_settings(tab: Option<&str>, core: &Arc<Core>) -> bool {
             true
         }
         Err(error) => {
-            crate::startup::note(&format!("native Settings launch failed; using WebView: {error}"));
+            crate::startup::note(&format!(
+                "native Settings launch failed; using WebView: {error}"
+            ));
             false
         }
     }
