@@ -266,20 +266,6 @@ pub fn close_if_focused(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn close_if_focused(app: &AppHandle) -> bool {
-    // On Windows, the native WinUI 3 Settings sidecar runs in its own process
-    // and handles Ctrl+W locally. Do not close it when Ctrl+W is pressed in the
-    // Tauri main window; only close the in-process WebView fallback if focused.
-    if let Some(window) = app.get_webview_window(LABEL) {
-        if window.is_focused().unwrap_or(false) {
-            let _ = window.close();
-            return true;
-        }
-    }
-    false
-}
-
 #[cfg(target_os = "macos")]
 pub fn close(app: &AppHandle) {
     let _ = app.run_on_main_thread(|| unsafe { mizar_settings_close() });
