@@ -383,7 +383,7 @@ function CheckSummary({
         可更新到 {check.latest.version}
         <span className="text-muted-foreground">
           {' '}
-          · {formatGigabytes(check.latest.size_bytes)}
+          {check.latest.size_bytes !== null ? `· ${formatGigabytes(check.latest.size_bytes)}` : null}
           {downloading ? ' · 正在下载' : ''}
         </span>
       </span>

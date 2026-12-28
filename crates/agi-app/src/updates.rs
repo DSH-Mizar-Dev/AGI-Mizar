@@ -15,8 +15,9 @@
 //! the bundle; the private key lives in the release runner's secrets, so a
 //! compromised download host still cannot hand this app a payload it would take.
 
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
+use agi_core::{AppUpdateView, Core, ReleaseNoteEntry};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
@@ -27,6 +28,8 @@ const INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60
 
 /// The fallback's source: the newest published release, as the API describes it.
 const RELEASES_API: &str = "https://api.github.com/repos/DSH-Mizar-Dev/AGI-Mizar/releases/latest";
+const RELEASES_LIST_API: &str =
+    "https://api.github.com/repos/DSH-Mizar-Dev/AGI-Mizar/releases?per_page=20";
 
 /// Where a release page lives; the tag is the version with a `v` in front.
 const RELEASES_URL: &str = "https://github.com/DSH-Mizar-Dev/AGI-Mizar/releases/tag/v";
@@ -53,10 +56,13 @@ pub struct UpdateInfo {
     pub error_code: Option<String>,
     /// The updater's own words about a failure; log and tooltip material.
     pub error: Option<String>,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteEntry>,
 }
 
 /// The last answer, so the page can draw before it asks again.
 static LAST: RwLock<Option<UpdateInfo>> = RwLock::new(None);
+static CORE: RwLock<Option<Arc<Core>>> = RwLock::new(None);
 
 /// Record one line about the updater, somewhere a person can read it after the
 /// window is gone. The app is usually launched by Finder or Explorer, so stderr
@@ -124,10 +130,44 @@ pub fn state(app: &AppHandle) -> UpdateInfo {
     }
 }
 
+fn bridge_update_info(info: &UpdateInfo) -> AppUpdateView {
+    AppUpdateView {
+        current: info.current.clone(),
+        latest: info.latest.clone(),
+        available: info.available,
+        installable: info.installable,
+        release_url: info.release_url.clone(),
+        error_code: info.error_code.clone(),
+        error: info.error.clone(),
+        supported: true,
+        release_notes: info.release_notes.clone(),
+    }
+}
+
+pub fn attach_core(core: Arc<Core>) {
+    *CORE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&core));
+    if let Some(info) = LAST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        core.set_app_update(bridge_update_info(&info));
+    }
+}
+
 fn store(info: &UpdateInfo) {
     *LAST
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info.clone());
+    if let Some(core) = CORE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        core.set_app_update(bridge_update_info(info));
+    }
 }
 
 /// Read a release tag as a version: the `v` is part of the tag, not the version.
@@ -166,12 +206,103 @@ struct Release {
     /// unexpected one is ignored instead of offered.
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// Read the API's answer, letting only a published release through.
 fn parse_release(body: &str) -> Option<Release> {
     let release: Release = serde_json::from_str(body).ok()?;
     (!release.draft).then_some(release)
+}
+
+fn collect_release_notes(
+    releases: &[Release],
+    current: &Version,
+    latest: &Version,
+) -> Vec<ReleaseNoteEntry> {
+    let mut notes: Vec<(Version, ReleaseNoteEntry)> = releases
+        .iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| {
+            let version = parse_version(&release.tag_name)?;
+            if !version.cmp_precedence(current).is_gt() || !version.cmp_precedence(latest).is_le() {
+                return None;
+            }
+            let body = release.body.as_deref()?.trim();
+            if body.is_empty() || body == "See the commits in this tag." {
+                return None;
+            }
+            Some((
+                version.clone(),
+                ReleaseNoteEntry {
+                    version: version.to_string(),
+                    published_at: release.published_at.clone(),
+                    body: body.to_string(),
+                    url: release.html_url.clone(),
+                },
+            ))
+        })
+        .collect();
+    notes.sort_by(|(left, _), (right, _)| right.cmp_precedence(left));
+    notes.into_iter().map(|(_, note)| note).collect()
+}
+
+fn fallback_release_note(
+    latest: &Version,
+    fallback_body: Option<&str>,
+    fallback_url: Option<&str>,
+) -> Vec<ReleaseNoteEntry> {
+    let Some(body) = fallback_body
+        .map(str::trim)
+        .filter(|body| !body.is_empty() && *body != "See the commits in this tag.")
+    else {
+        return Vec::new();
+    };
+    vec![ReleaseNoteEntry {
+        version: latest.to_string(),
+        published_at: None,
+        body: body.to_string(),
+        url: fallback_url.map(str::to_string),
+    }]
+}
+
+async fn fetch_release_notes(
+    current: &Version,
+    latest: &Version,
+    fallback_body: Option<&str>,
+    fallback_url: Option<&str>,
+) -> Vec<ReleaseNoteEntry> {
+    let releases = async {
+        let client = reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .user_agent(format!("AGI-Mizar/{current}"))
+            .build()
+            .ok()?;
+        let response = client
+            .get(RELEASES_LIST_API)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        response.json::<Vec<Release>>().await.ok()
+    }
+    .await;
+    let notes = releases
+        .as_deref()
+        .map(|releases| collect_release_notes(releases, current, latest))
+        .unwrap_or_default();
+    if !notes.is_empty() {
+        notes
+    } else {
+        fallback_release_note(latest, fallback_body, fallback_url)
+    }
 }
 
 /// Ask the GitHub releases API for the newest published release.
@@ -239,6 +370,7 @@ async fn fallback(current: &Version, code: &'static str, detail: String) -> Upda
                 release_url: None,
                 error_code: Some(code.to_string()),
                 error: Some(detail),
+                release_notes: Vec::new(),
             };
         }
     };
@@ -247,14 +379,26 @@ async fn fallback(current: &Version, code: &'static str, detail: String) -> Upda
         Some(latest) if is_newer(&latest, current) => {
             let version = latest.to_string();
             note(&format!("{version} is available from the releases API"));
+            let release_url = release
+                .html_url
+                .clone()
+                .unwrap_or_else(|| release_page(&version));
+            let release_notes = fetch_release_notes(
+                current,
+                &latest,
+                release.body.as_deref(),
+                Some(&release_url),
+            )
+            .await;
             UpdateInfo {
                 current: current_text,
                 latest: Some(version.clone()),
                 available: true,
                 installable: false,
-                release_url: Some(release.html_url.unwrap_or_else(|| release_page(&version))),
+                release_url: Some(release_url),
                 error_code: None,
                 error: None,
+                release_notes,
             }
         }
         Some(latest) => {
@@ -268,6 +412,7 @@ async fn fallback(current: &Version, code: &'static str, detail: String) -> Upda
                 release_url: None,
                 error_code: None,
                 error: None,
+                release_notes: Vec::new(),
             }
         }
         None => {
@@ -283,6 +428,7 @@ async fn fallback(current: &Version, code: &'static str, detail: String) -> Upda
                 release_url: None,
                 error_code: Some(code.to_string()),
                 error: Some(detail),
+                release_notes: Vec::new(),
             }
         }
     }
@@ -299,14 +445,28 @@ pub async fn check(app: AppHandle) -> UpdateInfo {
     let info = match signed_check(&app).await {
         Ok(Some(update)) => {
             note(&format!("{} is available", update.version));
+            let release_url = release_page(&update.version);
+            let release_notes = match parse_version(&update.version) {
+                Some(latest) => {
+                    fetch_release_notes(
+                        &current,
+                        &latest,
+                        update.body.as_deref(),
+                        Some(&release_url),
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            };
             UpdateInfo {
                 current: current.to_string(),
                 latest: Some(update.version.clone()),
                 available: true,
                 installable: true,
-                release_url: Some(release_page(&update.version)),
+                release_url: Some(release_url),
                 error_code: None,
                 error: None,
+                release_notes,
             }
         }
         Ok(None) => {
@@ -319,6 +479,7 @@ pub async fn check(app: AppHandle) -> UpdateInfo {
                 release_url: None,
                 error_code: None,
                 error: None,
+                release_notes: Vec::new(),
             }
         }
         Err(error) => {
@@ -404,6 +565,7 @@ mod tests {
             release_url: Some("https://example.invalid/release".to_string()),
             error_code: Some("feed_missing".to_string()),
             error: Some("detail".to_string()),
+            release_notes: Vec::new(),
         };
         let json = serde_json::to_value(&info).expect("serialisable");
         assert_eq!(json["current"], "0.1.3");
@@ -413,7 +575,94 @@ mod tests {
         assert_eq!(json["release_url"], "https://example.invalid/release");
         assert_eq!(json["error_code"], "feed_missing");
         assert_eq!(json["error"], "detail");
-        assert_eq!(json.as_object().map(serde_json::Map::len), Some(7));
+        assert_eq!(json.as_object().map(serde_json::Map::len), Some(8));
+    }
+
+    fn release(tag_name: &str, body: &str, draft: bool, prerelease: bool) -> Release {
+        Release {
+            tag_name: tag_name.to_string(),
+            html_url: Some(format!("https://example.invalid/{tag_name}")),
+            draft,
+            prerelease,
+            published_at: Some("2026-12-25T00:00:00Z".to_string()),
+            body: Some(body.to_string()),
+        }
+    }
+
+    #[test]
+    fn release_notes_are_cumulative_and_newest_first() {
+        let releases = [
+            release("v0.4.1", "Patch one", false, false),
+            release("v0.4.3", "Patch three", false, false),
+            release("v0.4.2", "Patch two", false, false),
+            release("v0.4.0", "Current", false, false),
+            release("v0.4.4", "Beyond latest", false, false),
+        ];
+        let notes =
+            collect_release_notes(&releases, &Version::new(0, 4, 0), &Version::new(0, 4, 3));
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| note.version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.4.3", "0.4.2", "0.4.1"]
+        );
+    }
+
+    #[test]
+    fn release_notes_skip_drafts_prereleases_and_default_bodies() {
+        let releases = [
+            release("v0.4.5", "Draft", true, false),
+            release("v0.4.4", "Preview", false, true),
+            release("v0.4.3", "  See the commits in this tag.  ", false, false),
+            release("v0.4.2", "  ", false, false),
+            release("v0.4.1", "Useful update", false, false),
+        ];
+        let notes =
+            collect_release_notes(&releases, &Version::new(0, 4, 0), &Version::new(0, 4, 5));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].version, "0.4.1");
+        assert_eq!(notes[0].body, "Useful update");
+    }
+
+    #[test]
+    fn release_notes_keep_minor_and_patch_jumps_in_version_order() {
+        let releases = [
+            release("v0.5.0", "Next minor", false, false),
+            release("v0.4.9", "Last patch", false, false),
+            release("v0.4.2", "Earlier patch", false, false),
+        ];
+        let notes =
+            collect_release_notes(&releases, &Version::new(0, 4, 1), &Version::new(0, 5, 0));
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| note.version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.5.0", "0.4.9", "0.4.2"]
+        );
+    }
+
+    #[test]
+    fn missing_api_notes_fall_back_to_the_signed_feed_body() {
+        let notes = fallback_release_note(
+            &Version::new(0, 4, 3),
+            Some("  Added native updater notes. "),
+            Some("https://example.invalid/release"),
+        );
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].version, "0.4.3");
+        assert_eq!(notes[0].body, "Added native updater notes.");
+        assert_eq!(
+            notes[0].url.as_deref(),
+            Some("https://example.invalid/release")
+        );
+        assert!(fallback_release_note(
+            &Version::new(0, 4, 3),
+            Some("See the commits in this tag."),
+            None,
+        )
+        .is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { motion } from 'motion/react'
 import type { DatasetState, DshPluginView, EngineId, ServerView } from '@/api'
-import { DshPluginUpdateDialog } from '@/components/DshPluginUpdateDialog.next'
+import { SoftwareUpdateDialog } from '@/components/SoftwareUpdateDialog'
 import { CommandPalette } from '@/components/shell/CommandPalette'
 import { ConnectionBanner } from '@/components/shell/ConnectionBanner'
 import { Providers } from '@/components/shell/Providers'
@@ -11,8 +11,8 @@ import { WindowResizeHandles } from '@/components/shell/WindowResizeHandles'
 import { useAccount } from '@/hooks/use-account'
 import { useHotkeys } from '@/hooks/use-hotkeys'
 import { useKernelState } from '@/hooks/use-kernel-state'
-import { usePluginPrompt } from '@/hooks/use-plugin-prompt'
 import { useRelayStatus } from '@/hooks/use-relay-status'
+import { useSoftwareUpdates } from '@/hooks/use-software-updates'
 import { useTheme } from '@/hooks/use-theme'
 import { useTools } from '@/hooks/use-tools'
 import { useUsage } from '@/hooks/use-usage'
@@ -94,6 +94,7 @@ function pageKey(page: Page): string {
  */
 export function MainWindow() {
   const { snapshot, setSnapshot, banner, setBanner, refreshState } = useKernelState()
+  const softwareUpdates = useSoftwareUpdates(snapshot, setSnapshot)
   const { serverConnected, relayUrl, readRelayStatus } = useRelayStatus()
   const {
     account,
@@ -111,8 +112,6 @@ export function MainWindow() {
     setSnapshot,
     setBanner,
   })
-  const { pluginPrompt, dismissPluginPrompt, pluginUpdated } = usePluginPrompt(snapshot, setSnapshot)
-
   const [page, setPage] = useState<Page>({ kind: 'home' })
   const [surfaceMemory, setSurfaceMemory] = useState<Record<HostEngine, AgentSurface>>(loadSurfaceMemory)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -275,6 +274,8 @@ export function MainWindow() {
             serverOrigin={serverOrigin}
             relayUrl={relayUrl}
             account={account}
+            updateCount={softwareUpdates.availableCount}
+            onOpenUpdates={softwareUpdates.openDialog}
             onNavigate={applyPage}
             onOpenCommandPalette={() => setPaletteOpen(true)}
             openSettings={openSettings}
@@ -369,14 +370,21 @@ export function MainWindow() {
             onFocusSession={setFocusSession}
           />
         ) : null}
-        {pluginPrompt === null ? null : (
-          <DshPluginUpdateDialog
-            plugin={pluginPrompt}
-            kernel={kernel}
-            onDismiss={dismissPluginPrompt}
-            onUpdated={pluginUpdated}
-          />
-        )}
+        <SoftwareUpdateDialog
+          open={softwareUpdates.dialogOpen}
+          items={softwareUpdates.items}
+          snapshot={snapshot}
+          checking={softwareUpdates.checking}
+          error={softwareUpdates.error}
+          setSnapshot={setSnapshot}
+          onOpenChange={(open) => {
+            if (open) softwareUpdates.openDialog()
+            else softwareUpdates.dismissLater()
+          }}
+          onDismissLater={softwareUpdates.dismissLater}
+          onSkipVersions={softwareUpdates.skipVersions}
+          onRecheck={softwareUpdates.recheckAll}
+        />
       </div>
     )
   }

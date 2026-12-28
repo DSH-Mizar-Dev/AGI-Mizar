@@ -10,7 +10,7 @@
  * `仅桌面窗口可用` and the pages grey their buttons out instead.
  */
 
-import type { EngineId } from './api'
+import type { EngineId, ReleaseNoteEntry } from './api'
 import { desktopPlatform, type DesktopPlatform } from './platform'
 
 /** Why a check could not answer. The About page turns each code into Chinese. */
@@ -41,6 +41,8 @@ export interface UpdateStatus {
   error_code: UpdateErrorCode | null
   /** The updater's technical detail about a failure. Tooltip material, not copy. */
   error: string | null
+  release_notes?: ReleaseNoteEntry[]
+  supported?: boolean
 }
 
 export interface ShellSettings {

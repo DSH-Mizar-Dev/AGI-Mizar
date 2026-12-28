@@ -59,6 +59,48 @@ pub struct StateSnapshot {
     /// travels here — only whether one is stored.
     #[serde(default)]
     pub narrator: NarratorPrefs,
+    #[serde(rename = "appUpdate", default, skip_serializing_if = "Option::is_none")]
+    pub app_update: Option<AppUpdateView>,
+    #[serde(rename = "modelCheck", default, skip_serializing_if = "Option::is_none")]
+    pub model_check: Option<ModelCheckView>,
+    #[serde(rename = "skippedUpdates", default)]
+    pub skipped_updates: SkippedUpdates,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedUpdates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsh_plugin: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateView {
+    pub current: String,
+    pub latest: Option<String>,
+    pub available: bool,
+    pub installable: bool,
+    pub release_url: Option<String>,
+    pub error_code: Option<String>,
+    pub error: Option<String>,
+    pub supported: bool,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteEntry>,
 }
 
 /// One row in the toolbox.
@@ -435,12 +477,17 @@ pub struct DownloadView {
 
 /// What the model repository says about the newest release.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelCheckView {
     /// The version installed on this machine, when one is.
     pub installed: Option<String>,
     pub latest: Option<RemoteModel>,
     /// Why the check failed, when it did.
     pub error: Option<String>,
+    #[serde(default)]
+    pub release_notes: Vec<ReleaseNoteEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked: Option<i64>,
 }
 
 /// A release the repository offers, resolved to a downloadable asset.
@@ -835,6 +882,15 @@ pub enum Command {
     ModelState,
     /// Ask the model repository what the newest release is.
     ModelCheck,
+    /// Remember the versions the operator chose to skip.
+    SkipUpdates {
+        #[serde(default)]
+        app: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default, rename = "dshPlugin", alias = "dsh_plugin")]
+        dsh_plugin: Option<String>,
+    },
     /// Download a model version; progress arrives as `model_progress` events.
     ModelDownload { version: String },
     /// Stop the download in flight.
@@ -1061,6 +1117,9 @@ pub enum ApiEvent {
     Notice { level: String, message: String },
     /// The narrative-judge preference changed. Carries the view, never the key.
     NarratorPrefsChanged { narrator: NarratorPrefs },
+    AppUpdateChanged { update: AppUpdateView },
+    ModelCheckChanged { check: ModelCheckView },
+    SkippedUpdatesChanged { skipped: SkippedUpdates },
 }
 
 #[cfg(test)]
@@ -1505,6 +1564,9 @@ mod tests {
             dsh_plugin: DshPluginView::default(),
             tools: vec![],
             narrator: NarratorPrefs::default(),
+            app_update: None,
+            model_check: None,
+            skipped_updates: SkippedUpdates::default(),
         })
         .unwrap();
         assert_eq!(snapshot["narrator"]["tier"], "mizarllm");
@@ -1514,5 +1576,76 @@ mod tests {
         // An old prefs object without the cloud fields is still the local tier.
         let old: NarratorPrefs = serde_json::from_str("{}").unwrap();
         assert_eq!(old, NarratorPrefs::default());
+    }
+
+    #[test]
+    fn update_snapshot_fields_use_the_shared_wire_names() {
+        let snapshot = serde_json::to_value(StateSnapshot {
+            version: "0.0.0".into(),
+            platform: "macos".into(),
+            theme: "system".into(),
+            engines: vec![],
+            sessions: vec![],
+            interactions: vec![],
+            onboarding: OnboardingView::default(),
+            model: ModelView::default(),
+            devices: vec![],
+            dataset: DatasetView::default(),
+            server: ServerView::default(),
+            dsh_plugin: DshPluginView::default(),
+            tools: vec![],
+            narrator: NarratorPrefs::default(),
+            app_update: Some(AppUpdateView {
+                release_notes: vec![ReleaseNoteEntry {
+                    version: "0.4.1".into(),
+                    published_at: Some("2026-12-25".into()),
+                    body: "Update".into(),
+                    url: None,
+                }],
+                ..Default::default()
+            }),
+            model_check: Some(ModelCheckView {
+                installed: None,
+                latest: None,
+                error: None,
+                release_notes: vec![],
+                last_checked: Some(1),
+            }),
+            skipped_updates: SkippedUpdates {
+                dsh_plugin: Some("1.2.3".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert_eq!(snapshot["appUpdate"]["current"], "");
+        assert_eq!(
+            snapshot["appUpdate"]["release_notes"][0]["publishedAt"],
+            "2026-12-25"
+        );
+        assert_eq!(snapshot["modelCheck"]["lastChecked"], 1);
+        assert_eq!(snapshot["skippedUpdates"]["dshPlugin"], "1.2.3");
+        assert!(snapshot.get("app_update").is_none());
+    }
+
+    #[test]
+    fn skip_updates_command_accepts_the_frontend_camel_case_field() {
+        let command: Command = serde_json::from_value(serde_json::json!({
+            "op": "skip_updates",
+            "app": "0.4.1",
+            "dshPlugin": "1.2.3"
+        }))
+        .unwrap();
+        match command {
+            Command::SkipUpdates {
+                app,
+                model,
+                dsh_plugin,
+            } => {
+                assert_eq!(app.as_deref(), Some("0.4.1"));
+                assert!(model.is_none());
+                assert_eq!(dsh_plugin.as_deref(), Some("1.2.3"));
+            }
+            _ => panic!("expected skip_updates"),
+        }
     }
 }

@@ -60,11 +60,13 @@ use std::time::{Duration, Instant};
 use agi_engine::{Engine, EngineError, EngineEvent};
 use agi_layout::model::{Backend, LabelMap, ModelManifest};
 use agi_layout::{facts_from_turn, Item, JournalEntry, Layout, LayoutService, Live, StateMachine};
+pub use agi_protocol::api::AppUpdateView as UpdateInfoDto;
 use agi_protocol::api::{
-    ApiError, ApiEvent, Command, CommandResponse, DshPluginView, EngineStatus, OnboardingView,
-    RemotePeerView, SelfHostDesktopsView, ServerView, StateSnapshot, UsageOverview,
-    DSH_PLUGIN_MIN_VERSION,
+    ApiError, ApiEvent, Command, CommandResponse, DshPluginView, EngineStatus, ModelCheckView,
+    OnboardingView, RemotePeerView, SelfHostDesktopsView, ServerView, SkippedUpdates,
+    StateSnapshot, UsageOverview, DSH_PLUGIN_MIN_VERSION,
 };
+pub use agi_protocol::api::{AppUpdateView, ReleaseNoteEntry};
 use agi_protocol::domain::{Interaction, Record, RecordKind, Session, SessionKey};
 use agi_protocol::engine::EngineId;
 use agi_protocol::state_frame::HEARTBEAT_MS;
@@ -87,6 +89,9 @@ const MAX_RECORDS: usize = 2_000;
 /// checks once. The number is small enough that a laptop left open for a day
 /// notices, large enough that a window polled every five seconds never does.
 const DSH_PLUGIN_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// How often a local Mizarllm install checks for a newer model.
+const MODEL_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How often the host compares bridge health that has no engine event.
 ///
@@ -172,6 +177,8 @@ pub struct Preferences {
     /// Switches for the built-in tools the toolbox lists.
     #[serde(default)]
     pub tools: tools::ToolPrefs,
+    #[serde(default)]
+    pub skipped_updates: SkippedUpdates,
 }
 
 /// The guide revision this build ships.
@@ -425,6 +432,7 @@ impl Default for Preferences {
             remote: RemotePrefs::default(),
             server: ServerPrefs::default(),
             tools: tools::ToolPrefs::default(),
+            skipped_updates: SkippedUpdates::default(),
         }
     }
 }
@@ -574,18 +582,6 @@ pub struct ShellSettingsPatchDto {
     pub tray_menu_only: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UpdateInfoDto {
-    pub current: String,
-    pub latest: Option<String>,
-    pub available: bool,
-    pub installable: bool,
-    pub release_url: Option<String>,
-    pub error_code: Option<String>,
-    pub error: Option<String>,
-    pub supported: bool,
-}
-
 #[async_trait::async_trait]
 pub trait ShellBridge: Send + Sync {
     async fn settings(&self) -> Result<ShellSettingsDto, String>;
@@ -679,6 +675,8 @@ pub struct Core {
     layouts: Arc<Mutex<HashMap<(SessionKey, u32), Layout>>>,
     /// The model directory, the downloader and the sidecar, as one thing.
     model_service: Arc<ModelService>,
+    app_update: RwLock<Option<AppUpdateView>>,
+    model_check: RwLock<Option<ModelCheckView>>,
     /// The active model, when one is.
     manifest: RwLock<Option<ModelManifest>>,
     /// What each session is doing, and the interval it is on.
@@ -924,6 +922,8 @@ impl Core {
             layout: RwLock::new(None),
             layouts: Arc::new(Mutex::new(HashMap::new())),
             model_service: Arc::clone(&model_service),
+            app_update: RwLock::new(None),
+            model_check: RwLock::new(None),
             manifest: RwLock::new(manifest),
             states: Arc::new(Mutex::new(HashMap::new())),
             bridged_turns: Mutex::new(HashSet::new()),
@@ -1240,6 +1240,65 @@ impl Core {
     /// The narrative-judge settings, including the builder Desktop-D3B calls.
     pub fn narrator_prefs(&self) -> &narrator_prefs::NarratorPrefsStore {
         &self.narrator_prefs
+    }
+
+    pub fn skipped_updates(&self) -> SkippedUpdates {
+        self.preferences
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .skipped_updates
+            .clone()
+    }
+
+    pub fn skip_updates(
+        &self,
+        app: Option<String>,
+        model: Option<String>,
+        dsh_plugin: Option<String>,
+    ) -> SkippedUpdates {
+        let skipped = {
+            let mut preferences = self
+                .preferences
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let merge = |stored: &mut Option<String>, incoming: Option<String>| {
+                if let Some(version) = incoming
+                    .map(|value| value.trim().to_string())
+                    .filter(|version| !version.is_empty())
+                {
+                    *stored = Some(version);
+                }
+            };
+            merge(&mut preferences.skipped_updates.app, app);
+            merge(&mut preferences.skipped_updates.model, model);
+            merge(&mut preferences.skipped_updates.dsh_plugin, dsh_plugin);
+            preferences.skipped_updates.clone()
+        };
+        self.save_preferences();
+        self.publish(ApiEvent::SkippedUpdatesChanged {
+            skipped: skipped.clone(),
+        });
+        skipped
+    }
+
+    pub fn set_app_update(&self, update: AppUpdateView) {
+        *self
+            .app_update
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(update.clone());
+        self.publish(ApiEvent::AppUpdateChanged { update });
+    }
+
+    pub async fn refresh_model_check(&self) -> ModelCheckView {
+        let check = self.model_service.check().await;
+        *self
+            .model_check
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(check.clone());
+        self.publish(ApiEvent::ModelCheckChanged {
+            check: check.clone(),
+        });
+        check
     }
 
     /// Narrative snapshots and delegation provenance for one install.
@@ -2485,6 +2544,22 @@ impl Core {
         });
     }
 
+    pub fn start_model_update_watch(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            loop {
+                if core
+                    .model_service
+                    .should_auto_check(core.narrator_prefs().view().tier)
+                {
+                    core.refresh_model_check().await;
+                }
+                tokio::time::sleep(MODEL_CHECK_INTERVAL).await;
+            }
+        });
+    }
+
     /// Hand the kernel a way to look for agents again.
     pub fn set_rescan(&self, rescan: RescanFn) {
         *self
@@ -3545,6 +3620,17 @@ impl Core {
             dsh_plugin: self.dsh_plugin_view(),
             tools: tools::views(self),
             narrator: self.narrator_prefs.view(),
+            app_update: self
+                .app_update
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            model_check: self
+                .model_check
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            skipped_updates: self.skipped_updates(),
         }
     }
 
@@ -4932,7 +5018,12 @@ impl Core {
                 }
             }
             Command::ModelState => CommandResponse::ok(self.model_service.state()),
-            Command::ModelCheck => CommandResponse::ok(self.model_service.check().await),
+            Command::ModelCheck => CommandResponse::ok(self.refresh_model_check().await),
+            Command::SkipUpdates {
+                app,
+                model,
+                dsh_plugin,
+            } => CommandResponse::ok(self.skip_updates(app, model, dsh_plugin)),
             Command::ModelDownload { version } => {
                 match self.model_service.start_download(Some(version)) {
                     Ok(started) => CommandResponse::ok(started),
@@ -5249,6 +5340,70 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("set_server_prefs deadlocked on an unchanged choice");
         assert_eq!(answer.expect("the default choice is valid"), "official");
+    }
+
+    #[tokio::test]
+    async fn update_preferences_and_checks_are_persisted_and_snapshotted() {
+        let dir = tempfile::tempdir().unwrap();
+        let model_service = ModelService::open(dir.path().join("models"));
+        model_service.route_sources(Vec::new());
+        let core = Core::with_model_service(Vec::new(), model_service);
+        let preferences_path = dir.path().join("preferences.json");
+        core.load_preferences(preferences_path.clone());
+        let mut events = core.subscribe();
+
+        let first = core.skip_updates(Some("0.4.2".into()), None, None);
+        assert_eq!(first.app.as_deref(), Some("0.4.2"));
+        let merged = core.skip_updates(None, Some("0.5.0".into()), None);
+        assert_eq!(merged.app.as_deref(), Some("0.4.2"));
+        assert_eq!(merged.model.as_deref(), Some("0.5.0"));
+        let persisted = read_preferences(&preferences_path).expect("preferences were saved");
+        assert_eq!(persisted.skipped_updates, merged);
+
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ApiEvent::SkippedUpdatesChanged { skipped } if skipped.app.as_deref() == Some("0.4.2")
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ApiEvent::SkippedUpdatesChanged { skipped } if skipped.model.as_deref() == Some("0.5.0")
+        ));
+
+        core.set_app_update(AppUpdateView {
+            current: "0.4.0".into(),
+            latest: Some("0.4.3".into()),
+            available: true,
+            installable: true,
+            supported: true,
+            ..Default::default()
+        });
+        let check = core.refresh_model_check().await;
+        assert!(check.last_checked.is_some());
+        let snapshot = core.snapshot();
+        assert_eq!(
+            snapshot
+                .app_update
+                .as_ref()
+                .and_then(|update| update.latest.as_deref()),
+            Some("0.4.3")
+        );
+        assert_eq!(
+            snapshot
+                .model_check
+                .as_ref()
+                .and_then(|model| model.last_checked),
+            check.last_checked
+        );
+        assert_eq!(snapshot.skipped_updates, merged);
+
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ApiEvent::AppUpdateChanged { update } if update.latest.as_deref() == Some("0.4.3")
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            ApiEvent::ModelCheckChanged { check: changed } if changed.last_checked == check.last_checked
+        ));
     }
 
     /// An adapter that answers from memory, so the kernel's own logic is what

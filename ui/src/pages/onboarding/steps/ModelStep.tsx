@@ -146,7 +146,9 @@ export function ModelStep({
               <div className="flex items-center justify-between gap-4">
                 <span className="text-sm">
                   可下载 {formatModelVersion(latest.version)}
-                  <span className="text-muted-foreground"> · {formatGigabytes(latest.size_bytes)}</span>
+                  {latest.size_bytes !== null ? (
+                    <span className="text-muted-foreground"> · {formatGigabytes(latest.size_bytes)}</span>
+                  ) : null}
                 </span>
                 <Button size="sm" onClick={() => void startDownload(latest.version)} disabled={busy !== null}>
                   {busy === 'download' ? <Spinner /> : null}

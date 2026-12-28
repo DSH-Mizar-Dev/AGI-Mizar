@@ -161,6 +161,7 @@ fn bridge_update_info(info: updates::UpdateInfo) -> agi_core::UpdateInfoDto {
         error_code: info.error_code,
         error: info.error,
         supported: true,
+        release_notes: info.release_notes,
     }
 }
 
@@ -794,6 +795,7 @@ fn main() {
                 install_icon_provider(&booted.core, handle.clone());
                 kernel::remember(booted.api_port, booted.api_token.clone());
                 let core = Arc::clone(&booted.core);
+                updates::attach_core(Arc::clone(&core));
                 install_shell_bridge(&core, handle.clone());
                 install_appearance_observer(&core, handle.clone());
                 let url = booted.window_url();

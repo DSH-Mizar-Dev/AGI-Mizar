@@ -1,4 +1,4 @@
-import { House, Search, Settings, Wrench } from 'lucide-react'
+import { Download, House, Search, Settings, Wrench } from 'lucide-react'
 import type { EngineId, EngineStatus, Session, ServerMode, AccountUser } from '@/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -22,6 +22,8 @@ interface SidebarProps {
   serverOrigin: string | null
   relayUrl: string | null
   account: AccountUser | null
+  updateCount: number
+  onOpenUpdates: () => void
   onNavigate: (page: Page) => void
   onOpenCommandPalette: () => void
   openSettings: (tab?: SettingsTabId) => void | Promise<void>
@@ -71,6 +73,8 @@ export function Sidebar({
   serverOrigin,
   relayUrl,
   account,
+  updateCount,
+  onOpenUpdates,
   onNavigate,
   onOpenCommandPalette,
   openSettings,
@@ -159,6 +163,22 @@ export function Sidebar({
         </nav>
 
         <div className="flex-1" />
+
+        {updateCount > 0 ? (
+          <button
+            type="button"
+            aria-label={`软件更新，${updateCount} 项可用`}
+            title="查看可用软件更新"
+            onClick={onOpenUpdates}
+            className="mb-2 flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium text-sidebar-foreground transition-colors hover:bg-sidebar-foreground/7 active:bg-sidebar-foreground/10"
+          >
+            <Download className="size-4 text-muted-foreground" aria-hidden />
+            <span className="flex-1 text-left">软件更新</span>
+            <span className="min-w-5 rounded-full bg-destructive px-1.5 py-0.5 text-center text-[11px] font-semibold leading-none tabular-nums text-white">
+              {updateCount > 99 ? '99+' : updateCount}
+            </span>
+          </button>
+        ) : null}
 
         <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">

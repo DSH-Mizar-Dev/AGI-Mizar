@@ -186,6 +186,31 @@ export interface ModelState {
   download: ModelDownload | null
 }
 
+export interface ReleaseNoteEntry {
+  version: string
+  publishedAt?: string | null
+  body: string
+  url?: string | null
+}
+
+export interface AppUpdateView {
+  current: string
+  latest: string | null
+  available: boolean
+  installable: boolean
+  release_url: string | null
+  error_code: 'feed_missing' | 'network' | 'unavailable' | 'failed' | null
+  error: string | null
+  supported: boolean
+  release_notes?: ReleaseNoteEntry[]
+}
+
+export interface SkippedUpdates {
+  app?: string | null
+  model?: string | null
+  dshPlugin?: string | null
+}
+
 /** What the model repository says the newest release is. */
 export interface ModelCheck {
   installed: string | null
@@ -193,12 +218,14 @@ export interface ModelCheck {
     id: string
     version: string
     url: string
-    sha256: string
-    size_bytes: number
+    sha256: string | null
+    size_bytes: number | null
     /** Whether `latest` is newer than what is installed. */
     newer: boolean
   } | null
   error: string | null
+  releaseNotes: ReleaseNoteEntry[]
+  lastChecked?: number | null
 }
 
 export interface ContextPressure {
@@ -456,6 +483,9 @@ export interface StateSnapshot {
    * Mizarllm tier and no cloud endpoint. The key itself never travels here.
    */
   narrator?: NarratorPrefs
+  appUpdate?: AppUpdateView | null
+  modelCheck?: ModelCheck | null
+  skippedUpdates?: SkippedUpdates
 }
 
 /** One row in the toolbox. */
@@ -633,6 +663,7 @@ export type Command =
   | { op: 'open_external'; url: string }
   | { op: 'model_state' }
   | { op: 'model_check' }
+  | { op: 'skip_updates'; app?: string; model?: string; dshPlugin?: string }
   | { op: 'model_download'; version: string }
   | { op: 'model_cancel' }
   | { op: 'model_activate'; id: string }
@@ -691,6 +722,9 @@ export type ApiEvent =
   | { type: 'dsh_plugin_changed'; plugin: DshPluginView }
   | { type: 'notice'; level: string; message: string }
   | { type: 'narrator_prefs_changed'; narrator: NarratorPrefs }
+  | { type: 'app_update_changed'; update: AppUpdateView }
+  | { type: 'model_check_changed'; check: ModelCheck }
+  | { type: 'skipped_updates_changed'; skipped: SkippedUpdates }
 
 /** The token the shell put in this page's URL, when it used one. */
 function tokenFromLocation(): string {

@@ -293,6 +293,7 @@ pub async fn boot(config: BootConfig) -> anyhow::Result<Booted> {
     // it the way it discovers a binary. This asks npm once at launch and every
     // six hours after; the window turns an available update into a popup.
     core.start_dsh_plugin_watch();
+    core.start_model_update_watch();
 
     // The DSH home, decided the way the DSH CLI itself decides it: the CLI's own
     // override first, then a `.dsh` under the user's home. `home()` is the

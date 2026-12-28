@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use agi_layout::model::{ModelManifest, ModelRegistry};
 use agi_protocol::api::{
-    DownloadView, InstalledModel, ModelCheckView, ModelView, RemoteModel, RuntimeView,
+    DownloadView, InstalledModel, ModelCheckView, ModelView, NarratorTier, ReleaseNoteEntry,
+    RemoteModel, RuntimeView,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -201,6 +202,59 @@ struct RemoteManifest {
     sha256: Option<String>,
     #[serde(default)]
     size_bytes: Option<u64>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    changelog: Vec<ReleaseNoteEntry>,
+}
+
+fn release_notes(
+    remote: &RemoteManifest,
+    installed: Option<&str>,
+    latest: &str,
+) -> Vec<ReleaseNoteEntry> {
+    let mut notes: Vec<ReleaseNoteEntry> = remote
+        .changelog
+        .iter()
+        .filter(|entry| {
+            !entry.body.trim().is_empty()
+                && installed.is_none_or(|version| is_newer(&entry.version, version))
+                && !is_newer(&entry.version, latest)
+        })
+        .cloned()
+        .collect();
+    notes.sort_by(|left, right| {
+        if is_newer(&left.version, &right.version) {
+            std::cmp::Ordering::Less
+        } else if is_newer(&right.version, &left.version) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    });
+    if notes.is_empty() {
+        if let Some(body) = remote
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .filter(|body| !body.is_empty())
+        {
+            notes.push(ReleaseNoteEntry {
+                version: latest.to_string(),
+                published_at: None,
+                body: body.to_string(),
+                url: None,
+            });
+        }
+    }
+    notes
+}
+
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// A download in flight.
@@ -424,6 +478,20 @@ impl ModelService {
             .collect()
     }
 
+    pub fn should_auto_check(&self, tier: NarratorTier) -> bool {
+        let download_active = self
+            .download
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        should_auto_check_gate(
+            tier,
+            pinned_model_id().is_some(),
+            !self.installed_manifests().is_empty(),
+            download_active,
+        )
+    }
+
     /// Point the active model at the local tier the operator asked for.
     ///
     /// Safe before a Tokio runtime exists: the sidecar is stopped only when a
@@ -634,15 +702,18 @@ impl ModelService {
         let installed = self.manifest().map(|m| m.version);
         match self.newest().await {
             Ok(found) => {
+                let latest_version = found.remote.manifest.version.clone();
                 let newer = installed
                     .as_deref()
-                    .map(|current| is_newer(&found.remote.manifest.version, current))
+                    .map(|current| is_newer(&latest_version, current))
                     .unwrap_or(true);
+                let release_notes =
+                    release_notes(&found.remote, installed.as_deref(), &latest_version);
                 ModelCheckView {
                     installed,
                     latest: Some(RemoteModel {
                         id: found.remote.manifest.id.clone(),
-                        version: found.remote.manifest.version.clone(),
+                        version: latest_version,
                         url: found
                             .source
                             .url_for(&found.remote.manifest.version, &found.remote.file),
@@ -651,12 +722,16 @@ impl ModelService {
                         newer,
                     }),
                     error: None,
+                    release_notes,
+                    last_checked: Some(epoch_ms()),
                 }
             }
             Err(error) => ModelCheckView {
                 installed,
                 latest: None,
                 error: Some(error),
+                release_notes: Vec::new(),
+                last_checked: Some(epoch_ms()),
             },
         }
     }
@@ -1244,6 +1319,15 @@ fn pinned_model_id() -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
+fn should_auto_check_gate(
+    tier: NarratorTier,
+    pinned: bool,
+    has_installed_model: bool,
+    download_active: bool,
+) -> bool {
+    tier != NarratorTier::Cloud && !pinned && has_installed_model && !download_active
+}
+
 /// Whether this manifest is the Lite build.
 ///
 /// The id is the contract the directory already uses (`mizarllm-lite-v2`);
@@ -1634,6 +1718,132 @@ mod tests {
         assert!(is_newer("v1.1", "1.0.0"));
         assert!(is_newer("1.0", "0.9"));
         assert!(!is_newer("1", "1.0.0"));
+    }
+
+    #[test]
+    fn automatic_model_checks_respect_every_restraint_gate() {
+        assert!(!should_auto_check_gate(
+            NarratorTier::Cloud,
+            false,
+            true,
+            false,
+        ));
+        assert!(!should_auto_check_gate(
+            NarratorTier::Mizarllm,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_auto_check_gate(
+            NarratorTier::Mizarllm,
+            true,
+            true,
+            false,
+        ));
+        assert!(!should_auto_check_gate(
+            NarratorTier::Mizarllm,
+            false,
+            true,
+            true,
+        ));
+        assert!(should_auto_check_gate(
+            NarratorTier::MizarllmLite,
+            false,
+            true,
+            false,
+        ));
+    }
+
+    fn model_manifest() -> ModelManifest {
+        ModelManifest::parse(
+            r#"{
+                "id": "mizarllm-v2",
+                "version": "0.4.0",
+                "backend": { "kind": "rule" },
+                "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn old_remote_manifests_default_the_new_changelog_fields() {
+        let remote: RemoteManifest = serde_json::from_value(serde_json::json!({
+            "id": "mizarllm-v2",
+            "version": "0.4.0",
+            "backend": { "kind": "rule" },
+            "labels": { "done": 11, "needs_user": 4, "stalled": 9, "waiting": 8 },
+            "file": "mizarllm.gguf"
+        }))
+        .unwrap();
+        assert!(remote.notes.is_none());
+        assert!(remote.changelog.is_empty());
+    }
+
+    #[test]
+    fn model_changelog_filters_installed_and_future_versions_then_sorts_descending() {
+        let remote = RemoteManifest {
+            manifest: model_manifest(),
+            file: "mizarllm.gguf".to_string(),
+            sha256: None,
+            size_bytes: None,
+            notes: None,
+            changelog: vec![
+                ReleaseNoteEntry {
+                    version: "0.4.2".to_string(),
+                    body: "Second".to_string(),
+                    ..Default::default()
+                },
+                ReleaseNoteEntry {
+                    version: "0.4.0".to_string(),
+                    body: "Already installed".to_string(),
+                    ..Default::default()
+                },
+                ReleaseNoteEntry {
+                    version: "0.4.3".to_string(),
+                    body: "Newest".to_string(),
+                    ..Default::default()
+                },
+                ReleaseNoteEntry {
+                    version: "0.4.4".to_string(),
+                    body: "Not published yet".to_string(),
+                    ..Default::default()
+                },
+                ReleaseNoteEntry {
+                    version: "0.4.1".to_string(),
+                    body: "  ".to_string(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let notes = release_notes(&remote, Some("0.4.0"), "0.4.3");
+        assert_eq!(
+            notes
+                .iter()
+                .map(|entry| entry.version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.4.3", "0.4.2"]
+        );
+    }
+
+    #[test]
+    fn model_manifest_notes_are_the_fallback_when_changelog_has_no_entries() {
+        let remote = RemoteManifest {
+            manifest: model_manifest(),
+            file: "mizarllm.gguf".to_string(),
+            sha256: None,
+            size_bytes: None,
+            notes: Some("  Important fixes.  ".to_string()),
+            changelog: vec![ReleaseNoteEntry {
+                version: "0.4.0".to_string(),
+                body: "Already installed".to_string(),
+                ..Default::default()
+            }],
+        };
+        let notes = release_notes(&remote, Some("0.4.0"), "0.4.3");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].version, "0.4.3");
+        assert_eq!(notes[0].body, "Important fixes.");
     }
 
     #[test]

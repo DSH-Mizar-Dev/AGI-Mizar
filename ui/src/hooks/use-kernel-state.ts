@@ -97,6 +97,21 @@ export function useKernelState(): {
               current === null ? current : { ...current, narrator: event.narrator },
             )
             return
+          case 'app_update_changed':
+            setSnapshot((current) =>
+              current === null ? current : { ...current, appUpdate: event.update },
+            )
+            return
+          case 'model_check_changed':
+            setSnapshot((current) =>
+              current === null ? current : { ...current, modelCheck: event.check },
+            )
+            return
+          case 'skipped_updates_changed':
+            setSnapshot((current) =>
+              current === null ? current : { ...current, skippedUpdates: event.skipped },
+            )
+            return
           default:
             return
         }
