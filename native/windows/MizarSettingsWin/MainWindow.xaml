@@ -4,19 +4,39 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="设置">
     <Grid x:Name="RootGrid" RowDefinitions="48,*" Background="Transparent">
-        <Grid x:Name="AppTitleBar" Grid.Row="0" ColumnDefinitions="Auto,*" Padding="8,0,12,0">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                <Button x:Name="BackButton" ToolTipService.ToolTip="后退 (Alt+←)">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" ColumnDefinitions="Auto,*" Padding="8,0,0,0">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                <StackPanel.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundDisabled" Color="Transparent" />
+                    <SolidColorBrush x:Key="ButtonBorderBrushDisabled" Color="Transparent" />
+                </StackPanel.Resources>
+                <Button
+                    x:Name="BackButton"
+                    Width="36"
+                    Height="32"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="后退 (Alt+←)">
                     <FontIcon Glyph="&#xE72B;" FontFamily="Segoe Fluent Icons" FontSize="12" />
                 </Button>
-                <Button x:Name="ForwardButton" ToolTipService.ToolTip="前进 (Alt+→)">
+                <Button
+                    x:Name="ForwardButton"
+                    Width="36"
+                    Height="32"
+                    Padding="0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="4"
+                    ToolTipService.ToolTip="前进 (Alt+→)">
                     <FontIcon Glyph="&#xE72A;" FontFamily="Segoe Fluent Icons" FontSize="12" />
                 </Button>
             </StackPanel>
-            <Grid x:Name="TitleBarDragRegion" Grid.Column="1" Background="Transparent" Padding="10,0,0,0">
+            <Grid x:Name="TitleBarDragRegion" Grid.Column="1" Background="Transparent" Padding="8,0,140,0">
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <FontIcon Glyph="&#xE713;" FontFamily="Segoe Fluent Icons" FontSize="15" />
-                    <TextBlock Text="AGI Mizar 设置" FontSize="14" FontWeight="SemiBold" />
+                    <FontIcon Glyph="&#xE713;" FontFamily="Segoe Fluent Icons" FontSize="14" Opacity="0.85" />
+                    <TextBlock Text="AGI Mizar 设置" Style="{StaticResource CaptionTextBlockStyle}" FontSize="12" VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Grid>
@@ -24,30 +44,43 @@
             x:Name="Navigation"
             Grid.Row="1"
             PaneDisplayMode="Left"
-            OpenPaneLength="264"
+            OpenPaneLength="280"
             IsBackButtonVisible="Collapsed"
             IsPaneToggleButtonVisible="False"
             IsSettingsVisible="False"
             SelectionChanged="OnNavigationSelectionChanged">
             <NavigationView.PaneHeader>
-                <StackPanel Spacing="10" Padding="8,4,8,12">
+                <StackPanel Spacing="12" Padding="12,4,12,12">
                     <Button
                         x:Name="AccountHeader"
                         HorizontalAlignment="Stretch"
                         HorizontalContentAlignment="Left"
-                        Padding="10,8"
+                        Padding="10,10"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        CornerRadius="6"
                         Click="OnAccountHeaderClick">
-                        <StackPanel Orientation="Horizontal" Spacing="10">
-                            <PersonPicture x:Name="AccountPicture" DisplayName="Mizar" Width="38" Height="38" />
-                            <StackPanel VerticalAlignment="Center" Spacing="2">
-                                <TextBlock x:Name="AccountName" Text="AGI Mizar" FontWeight="SemiBold" />
-                                <TextBlock x:Name="AccountStatus" Text="正在连接…" FontSize="12" Opacity="0.72" />
+                        <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                            <PersonPicture x:Name="AccountPicture" Grid.Column="0" DisplayName="Mizar" Width="44" Height="44" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock
+                                    x:Name="AccountName"
+                                    Text="AGI Mizar"
+                                    FontSize="14"
+                                    FontWeight="SemiBold"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    x:Name="AccountStatus"
+                                    Text="正在连接…"
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
                             </StackPanel>
-                        </StackPanel>
+                        </Grid>
                     </Button>
                     <AutoSuggestBox
                         x:Name="SearchBox"
-                        PlaceholderText="搜索设置 (Ctrl+F)"
+                        PlaceholderText="查找设置 (Ctrl+F)"
                         QueryIcon="Find"
                         TextChanged="OnSearchTextChanged" />
                 </StackPanel>
@@ -63,7 +96,13 @@
                 <NavigationViewItem Content="数据与隐私" Tag="privacy"><NavigationViewItem.Icon><FontIcon Glyph="&#xE72E;" /></NavigationViewItem.Icon></NavigationViewItem>
                 <NavigationViewItem Content="关于" Tag="about"><NavigationViewItem.Icon><FontIcon Glyph="&#xE946;" /></NavigationViewItem.Icon></NavigationViewItem>
             </NavigationView.MenuItems>
-            <Frame x:Name="PageFrame" />
+            <Border
+                Background="{ThemeResource LayerOnMicaBaseAltFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1,1,0,0"
+                CornerRadius="8,0,0,0">
+                <Frame x:Name="PageFrame" />
+            </Border>
         </NavigationView>
     </Grid>
 </Window>

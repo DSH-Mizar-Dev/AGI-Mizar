@@ -1,12 +1,17 @@
+using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using MizarSettingsWin.Core.Models;
 using MizarSettingsWin.Core.Services;
+using Windows.Graphics;
 using Windows.System;
+using Windows.UI;
+using WinRT.Interop;
 
 namespace MizarSettingsWin;
 
@@ -18,6 +23,9 @@ public sealed record SettingsPageContext(
 
 public sealed partial class MainWindow : Window
 {
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
     private readonly KernelApiClient _client;
     private readonly SettingsPageContext _pageContext;
     private readonly SettingsHistory _history = new();
@@ -41,10 +49,11 @@ public sealed partial class MainWindow : Window
     public MainWindow(SettingsLaunchOptions launch, string token)
     {
         InitializeComponent();
-        Title = "设置";
+        Title = "AGI Mizar 设置";
         ExtendsContentIntoTitleBar = true;
-        // Only the title area drags the window so BackButton / ForwardButton remain clickable.
         SetTitleBar(TitleBarDragRegion);
+        ConfigureWindowBounds();
+
         _currentTheme = launch.Theme;
         _currentAccent = launch.Accent;
         SystemBackdrop = MicaController.IsSupported()
@@ -59,6 +68,7 @@ public sealed partial class MainWindow : Window
 
         BackButton.Click += (_, _) => NavigateHistory(_history.Back());
         ForwardButton.Click += (_, _) => NavigateHistory(_history.Forward());
+        RootGrid.ActualThemeChanged += (_, _) => UpdateTitleBarButtonColors();
 
         var searchAccelerator = new KeyboardAccelerator { Key = VirtualKey.F, Modifiers = VirtualKeyModifiers.Control };
         searchAccelerator.Invoked += (_, args) =>
@@ -80,7 +90,7 @@ public sealed partial class MainWindow : Window
         AddHistoryAccelerator(VirtualKey.Right);
         ApplyAppearance(launch.Theme, launch.Accent);
         _ = LoadAccountAsync();
-        _ = _client.WatchEventsAsync(_ =>
+        _ = _client.WatchEventsAsync(evt =>
         {
             DispatcherQueue.TryEnqueue(() => _ = LoadAccountAsync());
             return Task.CompletedTask;
@@ -94,6 +104,56 @@ public sealed partial class MainWindow : Window
 
         var initial = launch.Tab ?? "account";
         FocusTab(initial);
+    }
+
+    private void ConfigureWindowBounds()
+    {
+        var hwnd = WindowNative.GetWindowHandle(this);
+        var dpi = GetDpiForWindow(hwnd);
+        var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        var width = (int)Math.Round(1040 * scale);
+        var height = (int)Math.Round(720 * scale);
+        AppWindow.Resize(new SizeInt32(width, height));
+
+        var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+        if (displayArea is not null)
+        {
+            var workArea = displayArea.WorkArea;
+            var x = workArea.X + Math.Max(0, (workArea.Width - width) / 2);
+            var y = workArea.Y + Math.Max(0, (workArea.Height - height) / 2);
+            AppWindow.Move(new PointInt32(x, y));
+        }
+    }
+
+    private void UpdateTitleBarButtonColors()
+    {
+        var titleBar = AppWindow.TitleBar;
+        if (titleBar is null)
+        {
+            return;
+        }
+        var isDark = _currentTheme is "dark" or "oled"
+            || (_currentTheme == "system" && RootGrid.ActualTheme == ElementTheme.Dark);
+        titleBar.ButtonBackgroundColor = Colors.Transparent;
+        titleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
+        if (isDark)
+        {
+            titleBar.ButtonForegroundColor = Colors.White;
+            titleBar.ButtonHoverForegroundColor = Colors.White;
+            titleBar.ButtonHoverBackgroundColor = Color.FromArgb(24, 255, 255, 255);
+            titleBar.ButtonPressedForegroundColor = Color.FromArgb(200, 255, 255, 255);
+            titleBar.ButtonPressedBackgroundColor = Color.FromArgb(16, 255, 255, 255);
+            titleBar.ButtonInactiveForegroundColor = Color.FromArgb(140, 255, 255, 255);
+        }
+        else
+        {
+            titleBar.ButtonForegroundColor = Color.FromArgb(255, 25, 25, 25);
+            titleBar.ButtonHoverForegroundColor = Colors.Black;
+            titleBar.ButtonHoverBackgroundColor = Color.FromArgb(16, 0, 0, 0);
+            titleBar.ButtonPressedForegroundColor = Color.FromArgb(180, 0, 0, 0);
+            titleBar.ButtonPressedBackgroundColor = Color.FromArgb(28, 0, 0, 0);
+            titleBar.ButtonInactiveForegroundColor = Color.FromArgb(130, 25, 25, 25);
+        }
     }
 
     public void FocusTab(string tab)
@@ -128,6 +188,23 @@ public sealed partial class MainWindow : Window
                 Convert.ToByte(hex[5..7], 16));
             Application.Current.Resources["MizarAccentBrush"] = new SolidColorBrush(color);
         }
+        UpdateTitleBarButtonColors();
+        UpdateAccountHeaderHighlight();
+    }
+
+    private void UpdateAccountHeaderHighlight()
+    {
+        if (_history.Current == SettingsTab.Account)
+        {
+            var isDark = _currentTheme is "dark" or "oled"
+                || (_currentTheme == "system" && RootGrid.ActualTheme == ElementTheme.Dark);
+            AccountHeader.Background = new SolidColorBrush(
+                isDark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0));
+        }
+        else
+        {
+            AccountHeader.Background = new SolidColorBrush(Colors.Transparent);
+        }
     }
 
     private async Task LoadAccountAsync()
@@ -139,7 +216,8 @@ public sealed partial class MainWindow : Window
             var displayName = account.Value?.User?.Username ?? "未登录";
             AccountName.Text = displayName;
             AccountPicture.DisplayName = account.Value?.User?.Username ?? "Mizar";
-            AccountStatus.Text = $"{account.Value?.User?.Plan ?? "账户"} · {_snapshot.Platform} · {_snapshot.Version}";
+            AccountStatus.Text = account.Value?.User?.Email
+                ?? $"{account.Value?.User?.Plan ?? "本地账户"} · v{_snapshot.Version}";
         }
         catch (HttpRequestException error)
         {
@@ -227,9 +305,23 @@ public sealed partial class MainWindow : Window
         BackButton.IsEnabled = _history.CanGoBack;
         ForwardButton.IsEnabled = _history.CanGoForward;
         _isNavigating = true;
-        Navigation.SelectedItem = Navigation.MenuItems
-            .OfType<NavigationViewItem>()
-            .FirstOrDefault(item => string.Equals(item.Tag?.ToString(), tab.ToString(), StringComparison.OrdinalIgnoreCase));
+        if (tab == SettingsTab.Account)
+        {
+            // Clear nav-item highlight when Account top card is active
+            Navigation.SelectedItem = null;
+            foreach (var navItem in Navigation.MenuItems.OfType<NavigationViewItem>())
+            {
+                navItem.IsSelected = false;
+                VisualStateManager.GoToState(navItem, "Normal", false);
+            }
+        }
+        else
+        {
+            Navigation.SelectedItem = Navigation.MenuItems
+                .OfType<NavigationViewItem>()
+                .FirstOrDefault(item => string.Equals(item.Tag?.ToString(), tab.ToString(), StringComparison.OrdinalIgnoreCase));
+        }
+        UpdateAccountHeaderHighlight();
         _isNavigating = false;
     }
 

@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using MizarSettingsWin.Core.Models;
 using MizarSettingsWin.Core.Services;
+using Xunit;
 
 namespace MizarSettingsWin.Core.Tests;
 

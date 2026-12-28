@@ -7,12 +7,13 @@ using MizarSettingsWin.Core.Models;
 using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.ViewManagement;
+using ShapePath = Microsoft.UI.Xaml.Shapes.Path;
 
 namespace MizarSettingsWin.Controls;
 
 public static class SettingsDemos
 {
-    private const double StageWidth = 176;
+    private const double StageWidth = 188;
     private const double StageHeight = 96;
 
     public static FrameworkElement Create(SettingsTab tab) => tab switch
@@ -35,7 +36,7 @@ public static class SettingsDemos
         Width = StageWidth,
         Height = StageHeight,
         CornerRadius = new CornerRadius(8),
-        Background = new SolidColorBrush(Color.FromArgb(18, 128, 128, 140)),
+        Background = new SolidColorBrush(Color.FromArgb(16, 128, 128, 140)),
         BorderBrush = new SolidColorBrush(Color.FromArgb(30, 128, 128, 140)),
         BorderThickness = new Thickness(1),
         Child = canvas
@@ -87,13 +88,13 @@ public static class SettingsDemos
             mt * mt * p0.Y + 2 * mt * t * c.Y + t * t * p1.Y);
     }
 
-    private static Path BuildQuadCurve(Point start, Point control, Point end, Brush stroke, double thickness, bool dashed = false)
+    private static ShapePath BuildQuadCurve(Point start, Point control, Point end, Brush stroke, double thickness, bool dashed = false)
     {
         var figure = new PathFigure { StartPoint = start, IsClosed = false };
         figure.Segments.Add(new QuadraticBezierSegment { Point1 = control, Point2 = end });
         var geometry = new PathGeometry();
         geometry.Figures.Add(figure);
-        var path = new Path
+        var path = new ShapePath
         {
             Data = geometry,
             Stroke = stroke,
@@ -111,53 +112,52 @@ public static class SettingsDemos
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
         var lightCard = new Border
         {
-            Width = 148,
+            Width = 156,
             Height = 74,
             CornerRadius = new CornerRadius(7),
             Background = new SolidColorBrush(Colors.White),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(36, 0, 0, 0)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(38, 0, 0, 0)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(lightCard, 14);
+        Canvas.SetLeft(lightCard, 16);
         Canvas.SetTop(lightCard, 11);
         canvas.Children.Add(lightCard);
 
         var darkOverlay = new Border
         {
-            Width = 74,
+            Width = 78,
             Height = 74,
             CornerRadius = new CornerRadius(0, 7, 7, 0),
             Background = new SolidColorBrush(Color.FromArgb(245, 28, 28, 32))
         };
-        Canvas.SetLeft(darkOverlay, 88);
+        Canvas.SetLeft(darkOverlay, 94);
         Canvas.SetTop(darkOverlay, 11);
         canvas.Children.Add(darkOverlay);
 
         var sidebar = new Rectangle
         {
-            Width = 34,
+            Width = 36,
             Height = 72,
             RadiusX = 5,
             RadiusY = 5,
             Fill = new SolidColorBrush(Color.FromArgb(30, 128, 128, 140))
         };
-        Canvas.SetLeft(sidebar, 15);
+        Canvas.SetLeft(sidebar, 17);
         Canvas.SetTop(sidebar, 12);
         canvas.Children.Add(sidebar);
 
         var activePill = new Rectangle
         {
-            Width = 24,
+            Width = 26,
             Height = 8,
             RadiusX = 4,
             RadiusY = 4,
             Fill = AccentBrush()
         };
-        Canvas.SetLeft(activePill, 20);
+        Canvas.SetLeft(activePill, 22);
         Canvas.SetTop(activePill, 34);
         canvas.Children.Add(activePill);
 
-        var dots = new List<Rectangle>();
         for (var row = 0; row < 3; row++)
         {
             for (var col = 0; col < 3; col++)
@@ -168,32 +168,31 @@ public static class SettingsDemos
                     Height = 5,
                     RadiusX = 1.5,
                     RadiusY = 1.5,
-                    Fill = (row == col) ? AccentBrush(210) : new SolidColorBrush(Color.FromArgb(90, 128, 128, 140))
+                    Fill = (row == col) ? AccentBrush(215) : new SolidColorBrush(Color.FromArgb(90, 128, 128, 140))
                 };
-                Canvas.SetLeft(dot, 60 + col * 9);
+                Canvas.SetLeft(dot, 64 + col * 9);
                 Canvas.SetTop(dot, 22 + row * 8);
                 canvas.Children.Add(dot);
-                dots.Add(dot);
             }
         }
 
         var cta = new Rectangle
         {
-            Width = 38,
+            Width = 40,
             Height = 9,
             RadiusX = 4.5,
             RadiusY = 4.5,
             Fill = AccentBrush()
         };
-        Canvas.SetLeft(cta, 60);
+        Canvas.SetLeft(cta, 64);
         Canvas.SetTop(cta, 64);
         canvas.Children.Add(cta);
 
         var beam = new Rectangle
         {
-            Width = 2,
+            Width = 1.5,
             Height = 74,
-            Fill = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255))
+            Fill = new SolidColorBrush(Color.FromArgb(145, 255, 255, 255))
         };
         Canvas.SetTop(beam, 11);
         canvas.Children.Add(beam);
@@ -203,11 +202,11 @@ public static class SettingsDemos
         {
             var phase = (elapsed % 5.5) / 5.5;
             var sweep = 0.28 + 0.44 * (0.5 + 0.5 * Math.Sin(phase * Math.PI * 2 - Math.PI / 2));
-            var cutX = 14 + 148 * sweep;
+            var cutX = 16 + 156 * sweep;
             Canvas.SetLeft(darkOverlay, cutX);
-            darkOverlay.Width = Math.Max(0, 162 - cutX);
-            Canvas.SetLeft(beam, cutX - 1);
-            cta.Width = 34 + Math.Sin(phase * Math.PI * 2) * 4;
+            darkOverlay.Width = Math.Max(0, 172 - cutX);
+            Canvas.SetLeft(beam, cutX - 0.75);
+            cta.Width = 36 + Math.Sin(phase * Math.PI * 2) * 4;
             activePill.Fill = AccentBrush();
             cta.Fill = AccentBrush();
         });
@@ -219,52 +218,52 @@ public static class SettingsDemos
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
         var screen = new Border
         {
-            Width = 148,
+            Width = 156,
             Height = 74,
             CornerRadius = new CornerRadius(7),
-            Background = new SolidColorBrush(Color.FromArgb(24, 128, 128, 140)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(50, 128, 128, 140)),
+            Background = new SolidColorBrush(Color.FromArgb(22, 128, 128, 140)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(52, 128, 128, 140)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(screen, 14);
+        Canvas.SetLeft(screen, 16);
         Canvas.SetTop(screen, 11);
         canvas.Children.Add(screen);
 
         var windowCard = new Border
         {
-            Width = 64,
+            Width = 66,
             Height = 36,
             CornerRadius = new CornerRadius(6),
-            Background = new SolidColorBrush(Color.FromArgb(52, 128, 128, 140)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(72, 128, 128, 140)),
+            Background = new SolidColorBrush(Color.FromArgb(50, 128, 128, 140)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(75, 128, 128, 140)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(windowCard, 48);
+        Canvas.SetLeft(windowCard, 52);
         Canvas.SetTop(windowCard, 27);
         canvas.Children.Add(windowCard);
 
         var trayPopup = new Border
         {
-            Width = 30,
+            Width = 32,
             Height = 28,
             CornerRadius = new CornerRadius(5),
-            Background = new SolidColorBrush(Color.FromArgb(46, 128, 128, 140)),
-            BorderBrush = AccentBrush(140),
+            Background = new SolidColorBrush(Color.FromArgb(44, 128, 128, 140)),
+            BorderBrush = AccentBrush(145),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(trayPopup, 124);
+        Canvas.SetLeft(trayPopup, 130);
         Canvas.SetTop(trayPopup, 41);
         canvas.Children.Add(trayPopup);
 
         var taskbar = new Rectangle
         {
-            Width = 146,
+            Width = 154,
             Height = 10,
             RadiusX = 3,
             RadiusY = 3,
             Fill = new SolidColorBrush(Color.FromArgb(42, 128, 128, 140))
         };
-        Canvas.SetLeft(taskbar, 15);
+        Canvas.SetLeft(taskbar, 17);
         Canvas.SetTop(taskbar, 74);
         canvas.Children.Add(taskbar);
 
@@ -276,7 +275,7 @@ public static class SettingsDemos
             RadiusY = 2,
             Fill = AccentBrush()
         };
-        Canvas.SetLeft(pinBadge, 81);
+        Canvas.SetLeft(pinBadge, 87);
         Canvas.SetTop(pinBadge, 77);
         canvas.Children.Add(pinBadge);
 
@@ -293,7 +292,7 @@ public static class SettingsDemos
             Height = 5,
             Fill = AccentBrush()
         };
-        Canvas.SetLeft(trayDot, 144.5);
+        Canvas.SetLeft(trayDot, 152.5);
         Canvas.SetTop(trayDot, 76.5);
         canvas.Children.Add(trayPulse);
         canvas.Children.Add(trayDot);
@@ -303,18 +302,20 @@ public static class SettingsDemos
         {
             var phase = (elapsed % 4.8) / 4.8;
             var silent = phase < 0.45;
-            windowCard.Width = silent ? 48 : 66;
+            windowCard.Width = silent ? 50 : 68;
             windowCard.Height = silent ? 26 : 36;
             windowCard.Opacity = silent ? 0.52 : 1.0;
-            Canvas.SetLeft(windowCard, silent ? 56 : 46);
+            Canvas.SetLeft(windowCard, silent ? 60 : 50);
             Canvas.SetTop(windowCard, silent ? 32 : 26);
 
             var r = 4.5 + 3.5 * ((phase * 1.5) % 1.0);
             trayPulse.Width = r * 2;
             trayPulse.Height = r * 2;
-            Canvas.SetLeft(trayPulse, 147 - r);
+            Canvas.SetLeft(trayPulse, 155 - r);
             Canvas.SetTop(trayPulse, 79 - r);
             trayPopup.Opacity = 0.65 + 0.35 * Math.Sin(phase * Math.PI * 2);
+            pinBadge.Fill = AccentBrush();
+            trayDot.Fill = AccentBrush();
         });
         return host;
     }
@@ -322,7 +323,7 @@ public static class SettingsDemos
     private static FrameworkElement CreateApprovalDemo()
     {
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
-        var barWidths = new[] { 22.0, 32.0, 26.0, 34.0, 24.0 };
+        var barWidths = new[] { 24.0, 34.0, 28.0, 36.0, 24.0 };
         var bars = new Rectangle[barWidths.Length];
         for (var i = 0; i < barWidths.Length; i++)
         {
@@ -334,36 +335,17 @@ public static class SettingsDemos
                 RadiusY = 2,
                 Fill = new SolidColorBrush(Color.FromArgb(75, 128, 128, 140))
             };
-            Canvas.SetLeft(bars[i], 14);
+            Canvas.SetLeft(bars[i], 16);
             Canvas.SetTop(bars[i], 19 + i * 13);
             canvas.Children.Add(bars[i]);
         }
 
-        var outerRing = new Ellipse
-        {
-            Width = 40,
-            Height = 40,
-            Stroke = AccentBrush(70),
-            StrokeThickness = 1.4
-        };
-        var innerRing = new Ellipse
-        {
-            Width = 26,
-            Height = 26,
-            Stroke = AccentBrush(140),
-            StrokeThickness = 1.4
-        };
-        var core = new Rectangle
-        {
-            Width = 16,
-            Height = 16,
-            RadiusX = 5,
-            RadiusY = 5,
-            Fill = AccentBrush()
-        };
-        Canvas.SetLeft(innerRing, 75);
+        var outerRing = new Ellipse { Width = 40, Height = 40, Stroke = AccentBrush(70), StrokeThickness = 1.4 };
+        var innerRing = new Ellipse { Width = 26, Height = 26, Stroke = AccentBrush(140), StrokeThickness = 1.4 };
+        var core = new Rectangle { Width = 16, Height = 16, RadiusX = 5, RadiusY = 5, Fill = AccentBrush() };
+        Canvas.SetLeft(innerRing, 81);
         Canvas.SetTop(innerRing, 35);
-        Canvas.SetLeft(core, 80);
+        Canvas.SetLeft(core, 86);
         Canvas.SetTop(core, 40);
         canvas.Children.Add(outerRing);
         canvas.Children.Add(innerRing);
@@ -378,25 +360,18 @@ public static class SettingsDemos
             BorderBrush = new SolidColorBrush(Color.FromArgb(75, 128, 128, 140)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(phone, 128);
+        Canvas.SetLeft(phone, 136);
         Canvas.SetTop(phone, 20);
         canvas.Children.Add(phone);
 
-        var summaryBar = new Rectangle
-        {
-            Width = 20,
-            Height = 4,
-            RadiusX = 2,
-            RadiusY = 2,
-            Fill = AccentBrush()
-        };
-        Canvas.SetLeft(summaryBar, 135);
+        var summaryBar = new Rectangle { Width = 20, Height = 4, RadiusX = 2, RadiusY = 2, Fill = AccentBrush() };
+        Canvas.SetLeft(summaryBar, 143);
         Canvas.SetTop(summaryBar, 32);
         canvas.Children.Add(summaryBar);
 
         var check = new Polyline
         {
-            Points = new PointCollection { new Point(140, 61), new Point(144, 65), new Point(151, 57) },
+            Points = new PointCollection { new Point(148, 61), new Point(152, 65), new Point(159, 57) },
             Stroke = new SolidColorBrush(Color.FromArgb(255, 34, 197, 94)),
             StrokeThickness = 2,
             StrokeStartLineCap = PenLineCap.Round,
@@ -410,18 +385,19 @@ public static class SettingsDemos
         {
             var phase = (elapsed % 4.5) / 4.5;
             var activeIdx = (int)(phase * bars.Length) % bars.Length;
+            var accent = AccentBrush(215);
             for (var i = 0; i < bars.Length; i++)
             {
-                bars[i].Fill = i == activeIdx
-                    ? AccentBrush(215)
-                    : new SolidColorBrush(Color.FromArgb(75, 128, 128, 140));
+                bars[i].Fill = i == activeIdx ? accent : new SolidColorBrush(Color.FromArgb(75, 128, 128, 140));
             }
             var scale = 1.0 + 0.09 * Math.Sin(phase * Math.PI * 2);
             var size = 40 * scale;
             outerRing.Width = size;
             outerRing.Height = size;
-            Canvas.SetLeft(outerRing, 88 - size / 2);
+            Canvas.SetLeft(outerRing, 94 - size / 2);
             Canvas.SetTop(outerRing, 48 - size / 2);
+            core.Fill = AccentBrush();
+            summaryBar.Fill = AccentBrush();
         });
         return host;
     }
@@ -429,10 +405,10 @@ public static class SettingsDemos
     private static FrameworkElement CreateServerDemo()
     {
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
-        var left = new Point(28, 48);
-        var right = new Point(148, 48);
-        var topCtrl = new Point(88, 12);
-        var botCtrl = new Point(88, 84);
+        var left = new Point(30, 48);
+        var right = new Point(158, 48);
+        var topCtrl = new Point(94, 12);
+        var botCtrl = new Point(94, 84);
         var arcStroke = new SolidColorBrush(Color.FromArgb(65, 128, 128, 140));
 
         canvas.Children.Add(BuildQuadCurve(left, topCtrl, right, arcStroke, 1.2));
@@ -444,12 +420,12 @@ public static class SettingsDemos
         canvas.Children.Add(packetBot);
 
         var hubHalo = new Ellipse { Width = 30, Height = 30, Fill = AccentBrush(44) };
-        Canvas.SetLeft(hubHalo, 73);
+        Canvas.SetLeft(hubHalo, 79);
         Canvas.SetTop(hubHalo, 33);
         canvas.Children.Add(hubHalo);
 
         var hubCore = new Ellipse { Width = 12, Height = 12, Fill = AccentBrush() };
-        Canvas.SetLeft(hubCore, 82);
+        Canvas.SetLeft(hubCore, 88);
         Canvas.SetTop(hubCore, 42);
         canvas.Children.Add(hubCore);
 
@@ -462,7 +438,7 @@ public static class SettingsDemos
             BorderBrush = new SolidColorBrush(Color.FromArgb(80, 128, 128, 140)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(desktop, 12);
+        Canvas.SetLeft(desktop, 14);
         Canvas.SetTop(desktop, 40);
         canvas.Children.Add(desktop);
 
@@ -475,7 +451,7 @@ public static class SettingsDemos
             BorderBrush = new SolidColorBrush(Color.FromArgb(80, 128, 128, 140)),
             BorderThickness = new Thickness(1)
         };
-        Canvas.SetLeft(phone, 144);
+        Canvas.SetLeft(phone, 152);
         Canvas.SetTop(phone, 37);
         canvas.Children.Add(phone);
 
@@ -489,6 +465,8 @@ public static class SettingsDemos
             Canvas.SetTop(packetTop, pt1.Y - 3);
             Canvas.SetLeft(packetBot, pt2.X - 3);
             Canvas.SetTop(packetBot, pt2.Y - 3);
+            packetTop.Fill = AccentBrush();
+            hubCore.Fill = AccentBrush();
         });
         return host;
     }
@@ -496,15 +474,15 @@ public static class SettingsDemos
     private static FrameworkElement CreateDevicesDemo()
     {
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
-        var center = new Point(88, 48);
+        var center = new Point(94, 48);
         var green = new SolidColorBrush(Color.FromArgb(255, 34, 197, 94));
         var greenSoft = new SolidColorBrush(Color.FromArgb(120, 34, 197, 94));
         var endpoints = new (Point Pos, double W, double H, bool Online)[]
         {
-            (new Point(28, 22), 24, 14, true),
-            (new Point(148, 22), 24, 14, true),
-            (new Point(30, 74), 14, 20, true),
-            (new Point(146, 74), 14, 20, false)
+            (new Point(30, 22), 24, 14, true),
+            (new Point(158, 22), 24, 14, true),
+            (new Point(32, 74), 14, 20, true),
+            (new Point(156, 74), 14, 20, false)
         };
         var packets = new List<(Ellipse Dot, Point Start, Point Ctrl, int Index)>();
         for (var i = 0; i < endpoints.Length; i++)
@@ -570,6 +548,7 @@ public static class SettingsDemos
                 Canvas.SetLeft(dot, pt.X - 2.5);
                 Canvas.SetTop(dot, pt.Y - 2.5);
             }
+            hubCore.Fill = AccentBrush();
         });
         return host;
     }
@@ -579,7 +558,7 @@ public static class SettingsDemos
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
         var card = new Border
         {
-            Width = 42,
+            Width = 44,
             Height = 36,
             CornerRadius = new CornerRadius(7),
             Background = new SolidColorBrush(Color.FromArgb(48, 128, 128, 140)),
@@ -591,9 +570,9 @@ public static class SettingsDemos
 
         var orange = new SolidColorBrush(Color.FromArgb(240, 249, 115, 22));
         var neutral = new SolidColorBrush(Color.FromArgb(120, 128, 128, 140));
-        var line1 = new Rectangle { Width = 24, Height = 4, RadiusX = 2, RadiusY = 2, Fill = orange };
+        var line1 = new Rectangle { Width = 26, Height = 4, RadiusX = 2, RadiusY = 2, Fill = orange };
         var line2 = new Rectangle { Width = 18, Height = 4, RadiusX = 2, RadiusY = 2, Fill = orange };
-        var line3 = new Rectangle { Width = 26, Height = 4, RadiusX = 2, RadiusY = 2, Fill = neutral };
+        var line3 = new Rectangle { Width = 28, Height = 4, RadiusX = 2, RadiusY = 2, Fill = neutral };
         Canvas.SetTop(line1, 38);
         Canvas.SetTop(line2, 46);
         Canvas.SetTop(line3, 54);
@@ -609,7 +588,7 @@ public static class SettingsDemos
             RadiusY = 5,
             Fill = new SolidColorBrush(Color.FromArgb(46, 34, 197, 94))
         };
-        Canvas.SetLeft(beamGlow, 83);
+        Canvas.SetLeft(beamGlow, 89);
         Canvas.SetTop(beamGlow, 12);
         canvas.Children.Add(beamGlow);
 
@@ -621,7 +600,7 @@ public static class SettingsDemos
             RadiusY = 1.5,
             Fill = new SolidColorBrush(Color.FromArgb(255, 34, 197, 94))
         };
-        Canvas.SetLeft(beamCore, 86.5);
+        Canvas.SetLeft(beamCore, 92.5);
         Canvas.SetTop(beamCore, 12);
         canvas.Children.Add(beamCore);
 
@@ -629,24 +608,24 @@ public static class SettingsDemos
         AttachAnimation(host, elapsed =>
         {
             var phase = (elapsed % 4.5) / 4.5;
-            var x = 18 + phase * 98;
+            var x = 18 + phase * 108;
             Canvas.SetLeft(card, x);
             Canvas.SetLeft(line1, x + 7);
             Canvas.SetLeft(line2, x + 7);
             Canvas.SetLeft(line3, x + 7);
-            var redacted = x + 21 >= 88;
+            var redacted = x + 22 >= 94;
             line1.Fill = redacted ? neutral : orange;
             line2.Fill = redacted ? neutral : orange;
         });
         return host;
     }
 
-    private static FrameworkElement CreateAboutRingMarkDemo()
+    public static FrameworkElement CreateAboutRingMarkDemo()
     {
         var mark = RingMark.Geometry;
         var canvas = new Canvas { Width = 64, Height = 64 };
         var scale = 4.0;
-        var arcEntries = new List<(RingArc Arc, PathFigure Figure, ArcSegment Segment, Path Shape)>();
+        var arcEntries = new List<(RingArc Arc, PathFigure Figure, ArcSegment Segment, ShapePath Shape)>();
         foreach (var arc in mark.Arcs)
         {
             var start = new Point(arc.Start.X * scale, arc.Start.Y * scale);
@@ -662,7 +641,7 @@ public static class SettingsDemos
             figure.Segments.Add(segment);
             var geometry = new PathGeometry();
             geometry.Figures.Add(figure);
-            var shape = new Path
+            var shape = new ShapePath
             {
                 Data = geometry,
                 Stroke = AccentBrush(),
@@ -686,8 +665,11 @@ public static class SettingsDemos
 
         var button = new Button
         {
-            Padding = new Thickness(12, 8),
-            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 12, 12, 12),
+            CornerRadius = new CornerRadius(14),
+            Background = new SolidColorBrush(Color.FromArgb(18, 128, 128, 140)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(30, 128, 128, 140)),
+            BorderThickness = new Thickness(1),
             Content = canvas
         };
         ToolTipService.SetToolTip(button, "点击重播 AGI Mizar 标志动画");
@@ -741,28 +723,52 @@ public static class SettingsDemos
     private static FrameworkElement CreateAccountDemo()
     {
         var canvas = new Canvas { Width = StageWidth, Height = StageHeight };
-        var outer = new Ellipse { Width = 64, Height = 64, Stroke = AccentBrush(70), StrokeThickness = 1.4 };
-        var inner = new Ellipse { Width = 44, Height = 44, Fill = AccentBrush(42) };
-        var core = new Ellipse { Width = 22, Height = 22, Fill = AccentBrush() };
-        Canvas.SetLeft(outer, 56);
-        Canvas.SetTop(outer, 16);
-        Canvas.SetLeft(inner, 66);
-        Canvas.SetTop(inner, 26);
-        Canvas.SetLeft(core, 77);
-        Canvas.SetTop(core, 37);
-        canvas.Children.Add(outer);
-        canvas.Children.Add(inner);
-        canvas.Children.Add(core);
+        var idCard = new Border
+        {
+            Width = 112,
+            Height = 58,
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(36, 128, 128, 140)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(65, 128, 128, 140)),
+            BorderThickness = new Thickness(1)
+        };
+        Canvas.SetLeft(idCard, 38);
+        Canvas.SetTop(idCard, 19);
+        canvas.Children.Add(idCard);
+
+        var avatarHalo = new Ellipse { Width = 34, Height = 34, Fill = AccentBrush(46) };
+        var avatarCore = new Ellipse { Width = 22, Height = 22, Fill = AccentBrush() };
+        Canvas.SetLeft(avatarHalo, 48);
+        Canvas.SetTop(avatarHalo, 31);
+        Canvas.SetLeft(avatarCore, 54);
+        Canvas.SetTop(avatarCore, 37);
+        canvas.Children.Add(avatarHalo);
+        canvas.Children.Add(avatarCore);
+
+        var bar1 = new Rectangle { Width = 44, Height = 5, RadiusX = 2.5, RadiusY = 2.5, Fill = AccentBrush(195) };
+        var bar2 = new Rectangle { Width = 32, Height = 4, RadiusX = 2, RadiusY = 2, Fill = new SolidColorBrush(Color.FromArgb(95, 128, 128, 140)) };
+        var bar3 = new Rectangle { Width = 22, Height = 4, RadiusX = 2, RadiusY = 2, Fill = new SolidColorBrush(Color.FromArgb(200, 34, 197, 94)) };
+        Canvas.SetLeft(bar1, 90);
+        Canvas.SetTop(bar1, 34);
+        Canvas.SetLeft(bar2, 90);
+        Canvas.SetTop(bar2, 44);
+        Canvas.SetLeft(bar3, 90);
+        Canvas.SetTop(bar3, 54);
+        canvas.Children.Add(bar1);
+        canvas.Children.Add(bar2);
+        canvas.Children.Add(bar3);
+
+        var orbitDot = new Ellipse { Width = 6, Height = 6, Fill = AccentBrush() };
+        canvas.Children.Add(orbitDot);
 
         var host = WrapStage(canvas);
         AttachAnimation(host, elapsed =>
         {
-            var phase = (elapsed % 4.0) / 4.0;
-            var size = 58 + Math.Sin(phase * Math.PI * 2) * 8;
-            outer.Width = size;
-            outer.Height = size;
-            Canvas.SetLeft(outer, 88 - size / 2);
-            Canvas.SetTop(outer, 48 - size / 2);
+            var angle = (elapsed % 4.5) / 4.5 * Math.PI * 2;
+            Canvas.SetLeft(orbitDot, 65 + Math.Cos(angle) * 20 - 3);
+            Canvas.SetTop(orbitDot, 48 + Math.Sin(angle) * 20 - 3);
+            avatarCore.Fill = AccentBrush();
+            orbitDot.Fill = AccentBrush();
         });
         return host;
     }
