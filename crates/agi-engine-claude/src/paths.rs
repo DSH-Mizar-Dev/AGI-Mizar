@@ -46,6 +46,11 @@ pub fn settings_path() -> PathBuf {
     claude_home().join("settings.json")
 }
 
+/// Live per-process records (one `<pid>.json` per running Claude process).
+pub fn sessions_dir() -> PathBuf {
+    claude_home().join("sessions")
+}
+
 /// The endpoint AGI Mizar publishes for its hook shim.
 ///
 /// The same file `agi-core` writes while the app is running. Kept here as a

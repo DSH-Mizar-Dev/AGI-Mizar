@@ -13,7 +13,13 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { PAGE_ENTER, SPRING_SNAPPY } from '@/lib/motion'
 import { failureMessage } from '@/lib/utils'
-import { AGENTS, sessionOnSurface, type AgentSurface, type AgentTab } from '@/navigation'
+import {
+  AGENTS,
+  ENGINE_SURFACES,
+  sessionOnSurface,
+  type AgentSurface,
+  type AgentTab,
+} from '@/navigation'
 import { SessionMessages } from './SessionMessages'
 
 interface RecentSessionsProps {
@@ -29,7 +35,8 @@ interface RecentSessionsProps {
  * The last few rows this engine found, with the surface that created them.
  *
  * A GUI-created transcript is still a session. Say "Claude 桌面" / "Codex 桌面"
- * when the source is known, and keep Claude's desktop rows read-only.
+ * when the source is known. Claude Desktop and CLI sessions are one
+ * controllable list; nothing here is read-only just because it came from GUI.
  */
 /** The rows this page actually lists. The picture-in-picture uses the same set. */
 export function visibleAgentSessions(
@@ -37,7 +44,7 @@ export function visibleAgentSessions(
   surface: AgentSurface | null,
   sessions: Session[],
 ): Session[] {
-  const tab = tabFor(engine, surface)
+  const tab = tabFor(engine, surfaceFor(engine, surface))
   return sessions
     .filter((session) => sessionOnSurface(session, tab) && session.origin === null)
     .sort((left, right) => right.updated_at - left.updated_at)
@@ -52,7 +59,8 @@ export function RecentSessions({
   focusSession,
   onFocusSessionConsumed,
 }: RecentSessionsProps) {
-  const rows = visibleAgentSessions(engine, surface, sessions)
+  const effectiveSurface = surfaceFor(engine, surface)
+  const rows = visibleAgentSessions(engine, effectiveSurface, sessions)
   const [open, setOpen] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
@@ -127,7 +135,7 @@ export function RecentSessions({
       <Section title="最近会话">
         {rows.length === 0 ? (
           <Card className="px-4 py-3">
-            <p className="text-sm text-muted-foreground">{emptySessionsCopy(surface)}</p>
+            <p className="text-sm text-muted-foreground">{emptySessionsCopy(effectiveSurface)}</p>
           </Card>
         ) : (
           <Card className="gap-0 divide-y py-0">
@@ -138,7 +146,6 @@ export function RecentSessions({
                   : session.source === 'codex_desktop'
                     ? 'Codex 桌面'
                     : null
-              const readOnly = session.source === 'claude_desktop'
               const cwd = session.cwd?.split('/').filter(Boolean).at(-1) ?? null
               const expanded = open === session.key
               return (
@@ -182,37 +189,29 @@ export function RecentSessions({
                       </div>
                     </div>
                     <div className="flex items-center gap-1">
-                      {readOnly ? (
-                        <Badge variant="outline" size="sm">
-                          只读
-                        </Badge>
-                      ) : (
-                        <>
-                          {engine === 'codex' ? (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              disabled={forking !== null}
-                              onClick={() => void fork(session)}
-                            >
-                              {forking === session.key ? <Spinner /> : <GitFork />}
-                              {forking === session.key ? '分叉中' : '分叉'}
-                            </Button>
-                          ) : null}
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            aria-expanded={expanded}
-                            className={expanded ? 'bg-accent' : undefined}
-                            onClick={() => toggle(session.key)}
-                          >
-                            <MessageSquare />
-                            发消息
-                          </Button>
-                        </>
-                      )}
+                      {engine === 'codex' ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={forking !== null}
+                          onClick={() => void fork(session)}
+                        >
+                          {forking === session.key ? <Spinner /> : <GitFork />}
+                          {forking === session.key ? '分叉中' : '分叉'}
+                        </Button>
+                      ) : null}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        aria-expanded={expanded}
+                        className={expanded ? 'bg-accent' : undefined}
+                        onClick={() => toggle(session.key)}
+                      >
+                        <MessageSquare />
+                        发消息
+                      </Button>
                     </div>
                   </div>
                   <AnimatePresence initial={false}>
@@ -227,32 +226,27 @@ export function RecentSessions({
                       >
                         <div className="border-t bg-muted/40 px-4 py-3">
                           <SessionMessages kernel={kernel} session={session.key} />
-                          {/* A Claude desktop transcript is readable but not
-                              continuable from here, so the title opens it
-                              without offering a send box the row calls 只读. */}
-                          {readOnly ? null : (
-                            <div className="mt-3 flex gap-2">
-                              <Input
-                                autoFocus
-                                value={draft}
-                                onChange={(event) => setDraft(event.target.value)}
-                                onKeyDown={(event) => {
-                                  if (event.key === 'Enter') void send(session)
-                                  if (event.key === 'Escape') setOpen(null)
-                                }}
-                                placeholder={session.running ? '追加消息…' : '发消息…'}
-                                className="min-w-0 flex-1"
-                              />
-                              <Button
-                                type="button"
-                                disabled={sending || draft.trim() === ''}
-                                onClick={() => void send(session)}
-                              >
-                                {sending ? <Spinner /> : <Send />}
-                                {sending ? '发送中' : '发送'}
-                              </Button>
-                            </div>
-                          )}
+                          <div className="mt-3 flex gap-2">
+                            <Input
+                              autoFocus
+                              value={draft}
+                              onChange={(event) => setDraft(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') void send(session)
+                                if (event.key === 'Escape') setOpen(null)
+                              }}
+                              placeholder={session.running ? '追加消息…' : '发消息…'}
+                              className="min-w-0 flex-1"
+                            />
+                            <Button
+                              type="button"
+                              disabled={sending || draft.trim() === ''}
+                              onClick={() => void send(session)}
+                            >
+                              {sending ? <Spinner /> : <Send />}
+                              {sending ? '发送中' : '发送'}
+                            </Button>
+                          </div>
                           {sendError !== null ? (
                             <div className="mt-3">
                               <Notice tone="error">{sendError}</Notice>
@@ -287,8 +281,13 @@ function tabFor(engine: EngineId, surface: AgentSurface | null): AgentTab {
   }
 }
 
+/** Claude is one unified surface now; legacy callers may still pass `gui`. */
+function surfaceFor(engine: EngineId, surface: AgentSurface | null): AgentSurface | null {
+  return ENGINE_SURFACES[engine] === null ? null : surface
+}
+
 function emptySessionsCopy(surface: AgentSurface | null): string {
-  const place = surface === 'gui' ? '桌面应用' : surface === 'cli' ? '命令行' : 'DSH'
+  const place = surface === 'gui' ? '桌面应用' : surface === 'cli' ? '命令行' : '桌面或命令行'
   return `这里还没有会话。在${place}里开始一个会话后会出现在这里。`
 }
 

@@ -12,7 +12,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Spinner } from '@/components/ui/spinner'
 import { ENGINE_MARKS } from '@/icons'
 import { failureMessage } from '@/lib/utils'
-import { AGENTS, type AgentSurface } from '@/navigation'
+import { AGENTS, ENGINE_SURFACES, type AgentSurface } from '@/navigation'
 import { isWindows } from '@/platform'
 import { ComputerUsePipHost } from '@/components/computer-use/ComputerUsePip'
 import { computerUseDshDesktopAvailable } from '@/lib/computer-use-desktop'
@@ -26,8 +26,8 @@ import { RecentSessions } from './RecentSessions'
 interface AgentPageProps {
   engine: EngineId
   /**
-   * Caller-owned. DSH is forced to `null`. Claude Code and Codex arrive as
-   * whatever the caller last chose (the first visit is GUI).
+   * Caller-owned. Engines without a GUI/CLI split are forced to `null`. Codex
+   * arrives as whatever the caller last chose (the first visit is GUI).
    */
   surface: AgentSurface | null
   status: EngineStatus | undefined
@@ -66,7 +66,7 @@ export function AgentPage({
   onFocusSessionConsumed,
   computerUseEnabled = false,
 }: AgentPageProps) {
-  const surface = engine === 'dsh' ? null : surfaceProp
+  const surface = ENGINE_SURFACES[engine] === null ? null : surfaceProp
   const name = AGENTS.find((agent) => agent.engine === engine)?.name ?? engine
   const connected = status?.connected ?? false
   const engaged = status?.engaged === true
@@ -196,7 +196,9 @@ export function AgentPage({
                     <p>
                       {surface === 'gui'
                         ? guiSurfaceCopy(name)
-                        : `${name} 在本机以命令行工具运行，模型与权限由它自己的配置文件管理。上方的「连接依赖」会检查它是否仍可用；装好或修好后可以点「重新检测」。`}
+                        : engine === 'claude'
+                          ? `${name} 的桌面应用与命令行共用同一份会话记录，可以在这里查看或继续。模型与权限由它自己的配置文件管理。上方的「连接依赖」会检查它是否仍可用；装好或修好后可以点「重新检测」。`
+                          : `${name} 在本机以命令行工具运行，模型与权限由它自己的配置文件管理。上方的「连接依赖」会检查它是否仍可用；装好或修好后可以点「重新检测」。`}
                     </p>
                   </Card>
                 )}
@@ -264,5 +266,5 @@ function guiSurfaceCopy(name: string): string {
   if (isWindows()) {
     return `${name} 的会话来自桌面应用。Windows 上这些会话在这里只读：桌面控制通道只在 macOS 与 Linux 提供，要继续请在命令行面操作。模型与权限由那个桌面应用自己的设置管理。`
   }
-  return `${name} 的会话来自桌面应用；Claude GUI 只读，Codex GUI 可以在最近会话里继续。模型与权限由桌面应用自己的设置管理。`
+  return `${name} 的会话来自桌面应用，可以在最近会话里继续。模型与权限由桌面应用自己的设置管理。`
 }

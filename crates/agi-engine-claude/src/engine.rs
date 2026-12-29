@@ -207,6 +207,9 @@ enum FrozenEvent {
 
 struct State {
     sessions: HashMap<String, Session>,
+    /// Sessions hidden by `archive`; excluded from the live list but kept in
+    /// the transcript store on disk.
+    archived: HashSet<String>,
     /// Running `claude -p` children, by session id.
     children: HashMap<String, tokio::process::Child>,
     /// Sessions a hook says are mid-turn.
@@ -242,6 +245,7 @@ impl State {
     fn new() -> Self {
         Self {
             sessions: HashMap::new(),
+            archived: HashSet::new(),
             children: HashMap::new(),
             active: HashSet::new(),
             bridged: HashSet::new(),
@@ -288,6 +292,12 @@ pub struct ClaudeEngine {
     /// A weak handle to self, so a method taking `&self` can start a task that
     /// owns the engine. `Arc::new_cyclic` fills it in after construction.
     me: Weak<ClaudeEngine>,
+    /// Live per-process Claude records. Test constructors default to an empty
+    /// path so they never read the real `~/.claude/sessions`.
+    sessions_dir: Mutex<PathBuf>,
+    /// Claude Desktop `claude-code-sessions` roots. Test constructors default
+    /// to empty so they never touch a real Desktop profile.
+    desktop_roots: Mutex<Vec<PathBuf>>,
 }
 
 impl ClaudeEngine {
@@ -307,17 +317,63 @@ impl ClaudeEngine {
             bridge_cache: Mutex::new(None),
             record_sync: Mutex::new(()),
             me: me.clone(),
+            sessions_dir: Mutex::new(PathBuf::new()),
+            desktop_roots: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Build an adapter wired to this machine's `~/.claude` directories and
+    /// Claude Desktop profile roots, using the discovered `claude` executable.
+    pub fn for_local_binary(binary: impl Into<String>) -> Arc<Self> {
+        let engine = Self::new(paths::projects_dir(), binary);
+        engine.set_sessions_dir(paths::sessions_dir());
+        engine.set_desktop_roots(desktop::session_roots());
+        engine
     }
 
     /// Build over the real `~/.claude/projects` and a `claude` found on `PATH`.
     pub fn from_environment() -> Arc<Self> {
         let binary = std::env::var("AGI_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
-        let engine = Self::new(paths::projects_dir(), binary);
+        let engine = Self::for_local_binary(binary);
         // This constructor is the boot path's "no executable was found" arm.
         // Transcripts make the list readable; they do not make the bridge.
         engine.binary_available.store(false, Ordering::Relaxed);
         engine
+    }
+
+    /// Point live-state checks at a custom `sessions/` directory (tests).
+    pub fn set_sessions_dir(&self, dir: impl Into<PathBuf>) {
+        *self
+            .sessions_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dir.into();
+    }
+
+    /// Point sidebar-card sync at custom `claude-code-sessions` roots (tests).
+    pub fn set_desktop_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .desktop_roots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = roots;
+    }
+
+    /// Point sidebar-card sync at one custom `claude-code-sessions` root (tests).
+    pub fn set_desktop_root(&self, root: impl Into<PathBuf>) {
+        self.set_desktop_roots(vec![root.into()]);
+    }
+
+    fn sessions_dir(&self) -> PathBuf {
+        self.sessions_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn desktop_roots(&self) -> Vec<PathBuf> {
+        self.desktop_roots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Tell the engine whether a UI is watching.
@@ -420,15 +476,26 @@ impl ClaudeEngine {
                 .collect()
         };
         let mut sessions = Vec::new();
+        let archived: HashSet<String> = self.state().archived.clone();
+        let sessions_dir = self.sessions_dir();
+        let desktop_roots = self.desktop_roots();
         // The desktop Code tab writes the same transcripts, with a title and a
         // model the transcript's first line may not have. Reading its metadata
         // is what lets the row say "Claude 桌面" instead of guessing from a path.
-        let desktop = desktop::by_cli_session(desktop::read_all());
+        let desktop = desktop::by_cli_session(desktop::read_from_roots(&desktop_roots));
+        let live_states = desktop::live_desktop_states(&sessions_dir);
 
         for file in paths::list_transcripts(&self.projects)
             .into_iter()
             .take(LIST_LIMIT)
         {
+            if archived.contains(&file.session_id) {
+                continue;
+            }
+            let gui = desktop.get(&file.session_id);
+            if gui.is_some_and(|card| card.is_archived) {
+                continue;
+            }
             let meta = peek(&file.path);
             let mut session = Session::bare(
                 SessionKey::new(EngineId::Claude, &file.session_id),
@@ -437,9 +504,13 @@ impl ClaudeEngine {
             session.cwd = meta.cwd;
             session.title = meta.custom_title.or(meta.title);
             session.model = meta.model;
-            session.running = running.contains(&file.session_id);
+            let live = live_states
+                .get(&file.session_id)
+                .copied()
+                .unwrap_or_default();
+            session.running = running.contains(&file.session_id) || live.running;
             session.turns = meta.turns;
-            if let Some(gui) = desktop.get(&file.session_id) {
+            if let Some(gui) = gui {
                 session.source = Some("claude_desktop".to_string());
                 session.title = gui.title.clone().or(session.title);
                 session.cwd = gui.cwd.clone().or(session.cwd);
@@ -532,9 +603,12 @@ impl ClaudeEngine {
             return;
         };
         let stamp = (metadata.len(), metadata.modified().ok());
+        let live_running = desktop::live_desktop_state(&self.sessions_dir(), session_id).running;
         let running = {
             let state = self.state();
-            state.children.contains_key(session_id) || state.active.contains(session_id)
+            state.children.contains_key(session_id)
+                || state.active.contains(session_id)
+                || live_running
         };
         let (cursor, has_watermark, previous_running) = {
             let state = self.state();
@@ -645,10 +719,6 @@ impl ClaudeEngine {
     }
 
     /// Whether this transcript belongs to Claude Desktop's Code tab.
-    ///
-    /// The desktop window owns the Claude Code process. Writing a prompt with
-    /// `claude -p --resume` would race that process and make the GUI's turn
-    /// model inconsistent, so the desktop surface is deliberately read-only.
     fn is_desktop_session(&self, session: &SessionKey) -> bool {
         self.state()
             .sessions
@@ -657,11 +727,19 @@ impl ClaudeEngine {
             == Some("claude_desktop")
     }
 
-    fn reject_desktop_write(&self, session: &SessionKey) -> Result<(), EngineError> {
-        if self.is_desktop_session(session) {
-            return Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                feature: "writing to a Claude Desktop session",
+    /// Refuse only while Claude Desktop is actively running a turn for this
+    /// session. An idle or closed Desktop session is fully controllable here.
+    fn reject_if_desktop_running(&self, session: &SessionKey) -> Result<(), EngineError> {
+        let live = desktop::live_desktop_state(&self.sessions_dir(), &session.id);
+        let external_active = {
+            let state = self.state();
+            state.active.contains(&session.id) && !state.children.contains_key(&session.id)
+        };
+        if live.running || external_active {
+            return Err(EngineError::Upstream {
+                code: "DESKTOP_TURN_RUNNING".to_string(),
+                message: "Claude Desktop is currently running a turn in this session. Watch live progress here and send once it finishes.".to_string(),
+                details: None,
             });
         }
         Ok(())
@@ -831,7 +909,81 @@ impl ClaudeEngine {
             engine.sync_live_records(&session_id, true);
             engine.refresh_sessions();
             engine.touch(&session_id);
+            engine.sync_desktop_card(&session_id, None, None).await;
         });
+    }
+
+    /// Mirror this session into Claude Desktop's `local_*.json` sidebar card.
+    ///
+    /// Best-effort: a machine without Claude Desktop has no account directory
+    /// and that is not an error. When an existing Desktop window is attached,
+    /// a non-creation update appends one non-intrusive notice because the open
+    /// window only picks up refreshes after a restart.
+    async fn sync_desktop_card(
+        &self,
+        session_id: &str,
+        title_override: Option<String>,
+        is_archived: Option<bool>,
+    ) {
+        let roots = self.desktop_roots();
+        if roots.is_empty() {
+            return;
+        }
+        let row = self.state().sessions.get(session_id).cloned();
+        let file = self.transcript_of(session_id);
+        let meta = file.as_ref().map(|file| peek(&file.path));
+        let cwd = row
+            .as_ref()
+            .and_then(|session| session.cwd.clone())
+            .or_else(|| meta.as_ref().and_then(|meta| meta.cwd.clone()))
+            .unwrap_or_default();
+        let title = title_override
+            .or_else(|| row.as_ref().and_then(|session| session.title.clone()))
+            .or_else(|| {
+                meta.as_ref()
+                    .and_then(|meta| meta.custom_title.clone().or_else(|| meta.title.clone()))
+            });
+        let model = row
+            .as_ref()
+            .and_then(|session| session.model.clone())
+            .or_else(|| meta.as_ref().and_then(|meta| meta.model.clone()));
+        let now = now_ms();
+        let last_activity_at = now
+            .max(row.as_ref().map(|session| session.updated_at).unwrap_or(0))
+            .max(file.as_ref().map(|file| file.mtime).unwrap_or(0));
+        let last_assistant_uuid = file
+            .as_ref()
+            .and_then(|file| latest_assistant_uuid(&file.path));
+        let update = desktop::DesktopCardSync {
+            cli_session_id: session_id.to_string(),
+            cwd,
+            title,
+            model,
+            last_activity_at,
+            last_assistant_uuid,
+            is_archived,
+        };
+        let sessions_dir = self.sessions_dir();
+        let id = session_id.to_string();
+        let result = tokio::task::spawn_blocking(move || {
+            let outcome = desktop::sync_session_card(&roots, &update);
+            let attached = desktop::live_desktop_state(&sessions_dir, &id)
+                .attached_pid
+                .is_some();
+            (outcome, attached)
+        })
+        .await;
+        match result {
+            Ok((Ok(outcome), true)) if !outcome.created => {
+                self.emit(EngineEvent::Notice {
+                    level: "info".to_string(),
+                    message: "Updated a Claude Desktop session; restart Claude if its window shows stale content."
+                        .to_string(),
+                });
+            }
+            Ok((Err(error), _)) => tracing::debug!("desktop card sync skipped: {error}"),
+            _ => {}
+        }
     }
 
     /// Drain a frozen child's stdout, record its facts, and stop at EOF.
@@ -964,7 +1116,7 @@ impl ClaudeEngine {
         let already_submitted = self.frozen_turn(&session.id, &frame_uuid).is_some();
 
         let existing = self.transcript_of(session.raw());
-        // Presence in the session cache is what lets `reject_desktop_write`
+        // Presence in the session cache is what lets `reject_if_desktop_running`
         // classify the owner. A transcript on disk alone does not say whether
         // the CLI or Claude Desktop's GUI wrote it, so it cannot authorise a
         // new child.
@@ -1303,17 +1455,14 @@ impl ClaudeEngine {
 
     /// The one hook that can answer for the operator.
     async fn pre_tool_use(&self, payload: &Value, session: Option<String>) -> Option<Value> {
-        // A desktop Code session is read-only here. Let Claude's own GUI decide
-        // the permission; surfacing a question this engine will refuse to answer
-        // would leave the GUI blocked on a UI that cannot resolve it.
+        // A Desktop GUI turn that this engine is not driving keeps its own
+        // approval dialog. When AGI Mizar spawned the child for an idle Desktop
+        // session, approvals do come to the phone.
         if let Some(id) = &session {
-            if self
-                .state()
-                .sessions
-                .get(id)
-                .and_then(|row| row.source.as_deref())
-                == Some("claude_desktop")
-            {
+            let driven_by_child = self.state().children.contains_key(id);
+            let skip_for_desktop_gui = !driven_by_child
+                && self.is_desktop_session(&SessionKey::new(EngineId::Claude, id));
+            if skip_for_desktop_gui {
                 return None;
             }
         }
@@ -1686,7 +1835,7 @@ impl Engine for ClaudeEngine {
             attachments: false,
             file_preview: true,
             fork: false,
-            archive: false,
+            archive: true,
             activity: true,
             balance: false,
             models: false,
@@ -1748,7 +1897,7 @@ impl Engine for ClaudeEngine {
         let running = {
             let state = self.state();
             state.children.contains_key(&session.id) || state.active.contains(&session.id)
-        };
+        } || desktop::live_desktop_state(&self.sessions_dir(), &session.id).running;
         let parsed = transcript::parse(&text, running);
 
         // A full read is the authoritative source for a title. The list guesses
@@ -2006,7 +2155,7 @@ impl Engine for ClaudeEngine {
         session: &SessionKey,
     ) -> Result<FrozenPromptSettings, EngineError> {
         frozen::validate_session(session)?;
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         let (model_override, permission_override, effort_override) = self
             .state()
             .overrides
@@ -2062,7 +2211,7 @@ impl Engine for ClaudeEngine {
         target: &FrozenPromptSettings,
     ) -> Result<FrozenPromptSettings, EngineError> {
         frozen::validate_session(session)?;
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         frozen::validate_settings(target)?;
         let effort = target
             .reasoning_effort
@@ -2082,9 +2231,10 @@ impl Engine for ClaudeEngine {
 
     /// Submit one durable prompt with the exact frozen settings.
     ///
-    /// A desktop/GUI session is refused: its owner is Claude Desktop, and a
-    /// second `claude -p` would race that process. `Steer` is refused because
-    /// this path launches a fresh child rather than writing into a live one.
+    /// A Desktop session that is actively running a turn is refused to avoid a
+    /// second `claude -p` racing that process; an idle one is controllable.
+    /// `Steer` is refused because this path launches a fresh child rather than
+    /// writing into a live one.
     async fn prompt_with_frozen_settings(
         &self,
         session: &SessionKey,
@@ -2096,7 +2246,7 @@ impl Engine for ClaudeEngine {
     ) -> Result<PromptEngineTurnReceipt, EngineError> {
         frozen::validate_session(session)?;
         frozen::require_queue(mode)?;
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         if operation_id.trim().is_empty() {
             return Err(frozen::error(
                 "CLAUDE_FROZEN_OPERATION_ID",
@@ -2165,7 +2315,7 @@ impl Engine for ClaudeEngine {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         // One process per prompt, so a session that is already running has no
         // room for a second. Saying so is better than a queue nobody can see.
         // The claim also covers a frozen child that has not reached `children`
@@ -2213,7 +2363,7 @@ impl Engine for ClaudeEngine {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         let mut state = self.state();
         let Some(mut child) = state.children.remove(&session.id) else {
             // Nothing running is not a failure.
@@ -2247,13 +2397,10 @@ impl Engine for ClaudeEngine {
             .get(id)
             .and_then(|pending| pending.session.clone())
         {
-            if self
-                .state()
-                .sessions
-                .get(&session)
-                .and_then(|row| row.source.as_deref())
-                == Some("claude_desktop")
-            {
+            let driven_by_child = self.state().children.contains_key(&session);
+            let desktop_gui_owned = !driven_by_child
+                && self.is_desktop_session(&SessionKey::new(EngineId::Claude, &session));
+            if desktop_gui_owned {
                 return Err(EngineError::Unsupported {
                     engine: EngineId::Claude,
                     feature: "answering a Claude Desktop approval",
@@ -2277,7 +2424,7 @@ impl Engine for ClaudeEngine {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         // Claude Code has no live model switch on a running turn: the choice is
         // an argument to the next process. Storing it is honest; pretending it
         // applied now would not be. A model-only choice selects the model's
@@ -2298,7 +2445,7 @@ impl Engine for ClaudeEngine {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         let mut state = self.state();
         let overrides = state.overrides.entry(session.id.clone()).or_default();
         overrides.model = Some(model.to_string());
@@ -2313,7 +2460,7 @@ impl Engine for ClaudeEngine {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
-        self.reject_desktop_write(session)?;
+        self.reject_if_desktop_running(session)?;
         self.state()
             .overrides
             .entry(session.id.clone())
@@ -2322,9 +2469,102 @@ impl Engine for ClaudeEngine {
         Ok(())
     }
 
+    async fn rename(&self, session: &SessionKey, title: &str) -> Result<(), EngineError> {
+        if session.engine != EngineId::Claude {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(EngineError::upstream("a session title cannot be empty"));
+        }
+        let exists = self.state().sessions.contains_key(&session.id)
+            || self.transcript_of(session.raw()).is_some();
+        if !exists {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        self.reject_if_desktop_running(session)?;
+        let changed = {
+            let mut state = self.state();
+            state.sessions.get_mut(&session.id).map(|row| {
+                row.title = Some(title.to_string());
+                row.clone()
+            })
+        };
+        if let Some(row) = changed {
+            self.emit(EngineEvent::SessionUpdated(row));
+        }
+        self.sync_desktop_card(&session.id, Some(title.to_string()), None)
+            .await;
+        Ok(())
+    }
+
+    async fn archive(
+        &self,
+        session: &SessionKey,
+        stop_activity: bool,
+    ) -> Result<(), EngineError> {
+        if session.engine != EngineId::Claude {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        let exists = self.state().sessions.contains_key(&session.id)
+            || self.transcript_of(session.raw()).is_some();
+        if !exists {
+            return Err(EngineError::UnknownSession(session.clone()));
+        }
+        self.reject_if_desktop_running(session)?;
+        if stop_activity {
+            let _ = self.cancel(session).await;
+        }
+        self.sync_desktop_card(&session.id, None, Some(true)).await;
+        {
+            let mut state = self.state();
+            state.archived.insert(session.id.clone());
+            state.sessions.remove(&session.id);
+        }
+        self.emit(EngineEvent::SessionRemoved(session.clone()));
+        Ok(())
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
         self.events.subscribe()
     }
+}
+
+/// The `uuid` of the newest assistant row in a transcript, if any.
+fn latest_assistant_uuid(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let window = 1024 * 1024u64;
+    let start = len.saturating_sub(window);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer).ok()?;
+    let text = String::from_utf8_lossy(&buffer);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        // The first line may begin mid-JSON after seeking into the tail.
+        lines.remove(0);
+    }
+    for line in lines.into_iter().rev() {
+        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        if let Some(uuid) = value
+            .get("uuid")
+            .and_then(Value::as_str)
+            .or_else(|| value.pointer("/message/uuid").and_then(Value::as_str))
+        {
+            if !uuid.is_empty() {
+                return Some(uuid.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The first line of a tool's argument or output, cut to one readable line.
@@ -2354,10 +2594,29 @@ mod tests {
 
     use super::*;
 
+    fn write_live_session(sessions_dir: &Path, name: &str, session_id: &str, status: &str) {
+        std::fs::create_dir_all(sessions_dir).unwrap();
+        let record = json!({
+            "pid": std::process::id(),
+            "sessionId": session_id,
+            "hostSessionId": null,
+            "entrypoint": "claude-desktop-app",
+            "status": status,
+            "updatedAt": now_ms(),
+        });
+        std::fs::write(
+            sessions_dir.join(format!("{name}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_desktop_session_refuses_cli_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let engine = ClaudeEngine::new(dir.path().join("projects"), "claude");
+        let sessions_dir = dir.path().join("sessions");
+        engine.set_sessions_dir(&sessions_dir);
         let key = SessionKey::new(EngineId::Claude, "s-desktop");
         {
             let mut state = engine.state();
@@ -2365,30 +2624,30 @@ mod tests {
             session.source = Some("claude_desktop".to_string());
             state.sessions.insert(key.id.clone(), session);
         }
+        write_live_session(&sessions_dir, "running", &key.id, "running");
 
         let prompt = engine.prompt(&key, "hello").await;
         assert!(matches!(
             prompt,
-            Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                ..
-            })
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
         ));
         let model = engine.set_model(&key, "claude-sonnet").await;
         assert!(matches!(
             model,
-            Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                ..
-            })
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
         ));
         let permission = engine.set_permission(&key, "acceptEdits").await;
         assert!(matches!(
             permission,
-            Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                ..
-            })
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
+        ));
+
+        // An external hook-observed turn is also still running.
+        let hooked = SessionKey::new(EngineId::Claude, "s-hooked");
+        engine.state().active.insert(hooked.id.clone());
+        assert!(matches!(
+            engine.set_model(&hooked, "claude-sonnet").await,
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
         ));
     }
 
@@ -2415,7 +2674,9 @@ mod tests {
     #[tokio::test]
     async fn a_desktop_session_refuses_the_frozen_path() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let engine = ClaudeEngine::new(dir.path().join("projects"), "claude");
+        let sessions_dir = dir.path().join("sessions");
+        engine.set_sessions_dir(&sessions_dir);
         let key = SessionKey::new(EngineId::Claude, "11111111-1111-4111-8111-111111111111");
         {
             let mut state = engine.state();
@@ -2423,6 +2684,7 @@ mod tests {
             session.source = Some("claude_desktop".to_string());
             state.sessions.insert(key.id.clone(), session);
         }
+        write_live_session(&sessions_dir, "running", &key.id, "running");
         let settings = FrozenPromptSettings {
             provider: "anthropic".to_string(),
             model: "claude-opus-4".to_string(),
@@ -2442,19 +2704,184 @@ mod tests {
             .await;
         assert!(matches!(
             prompt,
-            Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                ..
-            })
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
         ));
         let read = engine.read_frozen_settings(&key).await;
         assert!(matches!(
             read,
-            Err(EngineError::Unsupported {
-                engine: EngineId::Claude,
-                ..
-            })
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
         ));
+        let applied = engine.apply_frozen_settings(&key, &settings).await;
+        assert!(matches!(
+            applied,
+            Err(EngineError::Upstream { ref code, .. }) if code == "DESKTOP_TURN_RUNNING"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_idle_desktop_session_is_controllable_and_updates_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let projects = root.join("projects");
+        let sessions_dir = root.join("sessions");
+        let desktop_root = root.join("desktop").join("claude-code-sessions");
+        let workdir = root.join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let binary = if cfg!(windows) { "cmd" } else { "true" };
+        let engine = ClaudeEngine::new(&projects, binary);
+        engine.set_sessions_dir(&sessions_dir);
+        engine.set_desktop_root(&desktop_root);
+
+        let session_id = "44444444-4444-4444-8444-444444444444";
+        let key = SessionKey::new(EngineId::Claude, session_id);
+        write_live_session(&sessions_dir, "idle", session_id, "idle");
+        {
+            let mut state = engine.state();
+            let mut session = Session::bare(key.clone(), 10);
+            session.source = Some("claude_desktop".to_string());
+            session.cwd = Some(workdir.to_string_lossy().to_string());
+            session.title = Some("Old card".to_string());
+            state.sessions.insert(key.id.clone(), session);
+        }
+
+        let account = desktop_root.join("org-1").join("acct-1");
+        std::fs::create_dir_all(&account).unwrap();
+        let card_path = account.join("local_other-gui-id.json");
+        std::fs::write(
+            &card_path,
+            json!({
+                "sessionId": "local_other-gui-id",
+                "cliSessionId": session_id,
+                "cwd": workdir.to_string_lossy(),
+                "title": "Old card",
+                "lastActivityAt": 10,
+                "isArchived": false,
+                "recordKind": "cliTranscript",
+                "cliBinaryPin": "2.1.358",
+                "extraUnknown": { "kept": true }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let transcript = format!(
+            "{}{}",
+            user_line("hello", "2026-12-29T12:00:00Z"),
+            line(json!({
+                "type": "assistant",
+                "uuid": "assistant-tail-uuid",
+                "timestamp": "2026-12-29T12:00:01Z",
+                "cwd": workdir,
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-4",
+                    "content": [{ "type": "text", "text": "hi" }]
+                }
+            }))
+        );
+        write_transcript(&projects, session_id, &transcript);
+
+        engine.set_model(&key, "claude-sonnet-4").await.unwrap();
+        engine.set_permission(&key, "acceptEdits").await.unwrap();
+        let frozen = engine.read_frozen_settings(&key).await.unwrap();
+        assert_eq!(frozen.model, "claude-sonnet-4");
+        assert_eq!(frozen.permission, "acceptEdits");
+
+        let mut rx = engine.subscribe();
+        engine.prompt(&key, "hello").await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut updated = false;
+        let mut saw_notice = false;
+        while Instant::now() < deadline {
+            let value: Value =
+                serde_json::from_str(&std::fs::read_to_string(&card_path).unwrap()).unwrap();
+            if value.get("lastAssistantUuid").and_then(Value::as_str)
+                == Some("assistant-tail-uuid")
+            {
+                updated = true;
+            }
+            while let Ok(event) = rx.try_recv() {
+                if let EngineEvent::Notice { message, .. } = event {
+                    if message.contains("restart Claude") {
+                        saw_notice = true;
+                    }
+                }
+            }
+            if updated && saw_notice {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(updated, "the idle desktop card was not updated");
+        assert!(saw_notice, "an attached desktop window should get a notice");
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&card_path).unwrap()).unwrap();
+        assert_eq!(value["recordKind"], "cliTranscript");
+        assert_eq!(value["cliBinaryPin"], "2.1.358");
+        assert_eq!(value["extraUnknown"]["kept"], true);
+        assert!(value["lastActivityAt"].as_i64().unwrap() > 10);
+        assert!(!account.join(format!("local_{session_id}.json")).exists());
+    }
+
+    #[tokio::test]
+    async fn refresh_uses_desktop_roots_skips_archived_cards_and_exposes_archive_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let projects = root.join("projects");
+        let sessions_dir = root.join("sessions");
+        let desktop_root = root.join("desktop").join("claude-code-sessions");
+        let account = desktop_root.join("org-1").join("acct-1");
+        std::fs::create_dir_all(&account).unwrap();
+
+        let active_id = "55555555-5555-4555-8555-555555555555";
+        let archived_id = "66666666-6666-4666-8666-666666666666";
+        write_transcript(
+            &projects,
+            active_id,
+            &user_line("active", "2026-12-29T12:00:00Z"),
+        );
+        write_transcript(
+            &projects,
+            archived_id,
+            &user_line("archived", "2026-12-29T12:00:01Z"),
+        );
+        std::fs::write(
+            account.join(format!("local_{active_id}.json")),
+            json!({
+                "sessionId": format!("local_{active_id}"),
+                "cliSessionId": active_id,
+                "title": "Active Desktop Card",
+                "lastActivityAt": 200,
+                "isArchived": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            account.join(format!("local_{archived_id}.json")),
+            json!({
+                "sessionId": format!("local_{archived_id}"),
+                "cliSessionId": archived_id,
+                "title": "Archived Desktop Card",
+                "lastActivityAt": 201,
+                "isArchived": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_live_session(&sessions_dir, "active", active_id, "running");
+
+        let engine = ClaudeEngine::new(&projects, "claude");
+        engine.set_sessions_dir(&sessions_dir);
+        engine.set_desktop_root(&desktop_root);
+        assert!(engine.capabilities().archive);
+
+        let listed = engine.sessions().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key.id, active_id);
+        assert_eq!(listed[0].source.as_deref(), Some("claude_desktop"));
+        assert_eq!(listed[0].title.as_deref(), Some("Active Desktop Card"));
+        assert!(listed[0].running);
     }
 
     #[tokio::test]

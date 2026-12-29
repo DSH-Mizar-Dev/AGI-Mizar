@@ -308,9 +308,9 @@ export function AgentPage({
  */
 function guiSurfaceCopy(name: string): string {
   if (isWindows()) {
-    return `${name} 的会话来自桌面应用。Windows 上这些会话在这里只读：桌面控制通道只在 macOS 与 Linux 提供，要继续请在命令行面操作。模型与权限由那个桌面应用自己的设置管理。`
+    return `${name} 的会话来自桌面应用。Claude Code 的桌面与命令行共用同一份会话记录，可以在这里继续；Codex 的桌面控制通道只在 macOS 与 Linux 提供。模型与权限由那个桌面应用自己的设置管理。`
   }
-  return `${name} 的会话来自桌面应用；Claude GUI 只读，Codex GUI 可以在最近会话里继续。模型与权限由桌面应用自己的设置管理。`
+  return `${name} 的会话来自桌面应用；Claude Code 的桌面与命令行共用同一份会话记录，可以在这里继续。模型与权限由桌面应用自己的设置管理。`
 }
 
 /**
@@ -319,7 +319,8 @@ function guiSurfaceCopy(name: string): string {
  * The desktop window had no session list at all: the phone knew what happened
  * while the window only showed whether the engine was installed. A GUI-created
  * transcript is still a session, so show a short, read-only slice here and say
- * "Claude 桌面" / "Codex 桌面" when the source is known.
+ * "Claude 桌面" / "Codex 桌面" when the source is known. Claude Desktop and
+ * CLI sessions are now one controllable list.
  */
 function RecentSessions({
   tab,
@@ -402,7 +403,6 @@ function RecentSessions({
               : session.source === 'codex_desktop'
                 ? 'Codex 桌面'
                 : null
-          const readOnly = session.source === 'claude_desktop'
           const cwd = session.cwd?.split('/').filter(Boolean).at(-1) ?? null
           return (
             <div key={session.key} className="mz-divide-t px-4 py-2.5 text-[12px] leading-5">
@@ -424,36 +424,30 @@ function RecentSessions({
                         {source}
                       </span>
                     )}
-                    {readOnly ? (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">只读</span>
-                    ) : (
-                      <>
-                        {engine === 'codex' ? (
-                          <button
-                            type="button"
-                            className="ml-auto shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                            disabled={forking !== null}
-                            onClick={() => void fork(session)}
-                          >
-                            {forking === session.key ? '分叉中' : '分叉'}
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className={cn(
-                            'shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline',
-                            engine === 'codex' ? '' : 'ml-auto',
-                          )}
-                          onClick={() => {
-                            setOpen(open === session.key ? null : session.key)
-                            setDraft('')
-                            setError(null)
-                          }}
-                        >
-                          发消息
-                        </button>
-                      </>
-                    )}
+                    {engine === 'codex' ? (
+                      <button
+                        type="button"
+                        className="ml-auto shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        disabled={forking !== null}
+                        onClick={() => void fork(session)}
+                      >
+                        {forking === session.key ? '分叉中' : '分叉'}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={cn(
+                        'shrink-0 text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline',
+                        engine === 'codex' ? '' : 'ml-auto',
+                      )}
+                      onClick={() => {
+                        setOpen(open === session.key ? null : session.key)
+                        setDraft('')
+                        setError(null)
+                      }}
+                    >
+                      发消息
+                    </button>
                   </div>
                   <div className="mt-0.5 flex min-w-0 items-center gap-2 text-[10px] text-muted-foreground">
                     {cwd === null ? null : <span className="truncate">{cwd}</span>}

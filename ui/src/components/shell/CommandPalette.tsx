@@ -35,7 +35,7 @@ import {
 import { ClaudeMark, CodexMark, DshMark } from '@/icons'
 import { failureMessage } from '@/lib/utils'
 import { SETTINGS_TABS, type SettingsTabId } from '@/lib/settings-window'
-import type { AgentSurface, Page } from '@/navigation'
+import { ENGINE_SURFACES, type AgentSurface, type Page } from '@/navigation'
 import { isMac } from '@/platform'
 import type { ThemePreference } from '@/theme'
 import { THEMES } from '@/theme'
@@ -82,7 +82,7 @@ const ENGINE_NAME: Record<EngineId, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   grok: 'Grok',
-  antigravity: 'Antigravity CLI',
+  antigravity: 'Antigravity',
 }
 
 function modShortcut(digit: string): string {
@@ -96,7 +96,7 @@ function sessionEngine(key: string): EngineId {
 
 function sessionDestination(session: Session): { engine: EngineId; surface: AgentSurface | null } {
   const engine = sessionEngine(session.key)
-  if (engine === 'dsh') return { engine, surface: null }
+  if (ENGINE_SURFACES[engine] === null) return { engine, surface: null }
   const isGui = session.source === `${engine}_desktop`
   return { engine, surface: isGui ? 'gui' : 'cli' }
 }
@@ -197,18 +197,11 @@ export function CommandPalette({
             <CommandShortcut>{modShortcut('2')}</CommandShortcut>
           </CommandItem>
           <CommandItem
-            value="Claude Code GUI claude gui"
-            onSelect={() => runAndClose(() => goAgent('claude', 'gui'))}
+            value="Claude Code claude"
+            onSelect={() => runAndClose(() => goAgent('claude', null))}
           >
             <ClaudeMark size={16} aria-hidden />
-            Claude Code · GUI
-          </CommandItem>
-          <CommandItem
-            value="Claude Code CLI claude cli"
-            onSelect={() => runAndClose(() => goAgent('claude', 'cli'))}
-          >
-            <ClaudeMark size={16} aria-hidden />
-            Claude Code · CLI
+            Claude Code
             <CommandShortcut>{modShortcut('3')}</CommandShortcut>
           </CommandItem>
           <CommandItem value="Codex GUI codex gui" onSelect={() => runAndClose(() => goAgent('codex', 'gui'))}>

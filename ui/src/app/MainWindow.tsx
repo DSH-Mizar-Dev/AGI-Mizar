@@ -28,18 +28,18 @@ import { ToolSettingsPage } from '@/pages/toolbox/ToolSettingsPage'
 import { ToolboxPage } from '@/pages/toolbox/ToolboxPage'
 import { platformOf } from '@/platform'
 
-type HostEngine = 'claude' | 'codex'
+type HostEngine = 'codex'
 
 const SURFACE_KEY = 'agi-mizar.agent-surface'
 
 function loadSurfaceMemory(): Record<HostEngine, AgentSurface> {
-  const fallback: Record<HostEngine, AgentSurface> = { claude: 'gui', codex: 'gui' }
+  const fallback: Record<HostEngine, AgentSurface> = { codex: 'gui' }
   try {
     const raw = localStorage.getItem(SURFACE_KEY)
     if (!raw) return fallback
-    const parsed = JSON.parse(raw) as { claude?: unknown; codex?: unknown }
+    const parsed = JSON.parse(raw) as { codex?: unknown }
     const pick = (value: unknown): AgentSurface => (value === 'cli' || value === 'gui' ? value : 'gui')
-    return { claude: pick(parsed.claude), codex: pick(parsed.codex) }
+    return { codex: pick(parsed.codex) }
   } catch {
     return fallback
   }
@@ -79,7 +79,7 @@ const EMPTY_PLUGIN: DshPluginView = {
 }
 
 function isHostEngine(engine: EngineId): engine is HostEngine {
-  return engine === 'claude' || engine === 'codex'
+  return engine === 'codex'
 }
 
 function pageKey(page: Page): string {

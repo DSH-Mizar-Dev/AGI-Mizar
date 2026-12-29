@@ -782,8 +782,8 @@ async fn host_info_names_the_agents_the_computer_serves() {
         "{missing_engine}"
     );
     // A Claude CLI session has a real frozen settings boundary, so the host
-    // advertises it rather than treating the agent as read-only. Claude Desktop
-    // sessions still refuse it, which the dedicated applicability test covers.
+    // advertises it rather than treating the agent as read-only. A Claude
+    // Desktop session that is actively running a turn refuses it until idle.
     let claude_settings = call(
         &mut socket,
         "session.settings.get",

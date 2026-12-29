@@ -544,8 +544,8 @@ async fn probe_settings_capability(
 ) -> Option<ReadCapability> {
     // DSH's authority is its live projection; the CLI adapters prove their
     // boundary by returning a frozen settings snapshot for this exact session.
-    // A Claude Desktop session answers Unsupported here, so the capability is
-    // false rather than a promise the CLI path cannot keep.
+    // A Claude Desktop session that is mid-turn refuses with a typed error;
+    // Unsupported means this session cannot offer the boundary at all.
     if engine.id() == EngineId::Dsh {
         return match tokio::time::timeout(READ_CAPABILITY_TIMEOUT, engine.usage(session)).await {
             Ok(Ok(usage)) => (usage.model.is_some() || usage.permission_preset.is_some())
@@ -4411,7 +4411,7 @@ impl MizarServer {
                 // Only a CLI adapter whose frozen settings boundary answers for
                 // this exact session may enter the queue. DSH has no per-turn
                 // frozen configuration on `session/prompt`; a Claude Desktop
-                // session refuses the boundary because another process owns it.
+                // session that is actively running a turn refuses the boundary.
                 // In both cases the phone gets a refusal, never the legacy
                 // prompt path.
                 if key.engine == EngineId::Dsh {

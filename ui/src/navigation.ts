@@ -20,7 +20,7 @@ export type Page =
  */
 export const ENGINE_SURFACES: Record<EngineId, AgentSurface[] | null> = {
   dsh: null,
-  claude: ['gui', 'cli'],
+  claude: null,
   codex: ['gui', 'cli'],
   opencode: null,
   grok: null,
@@ -31,8 +31,8 @@ export const ENGINE_SURFACES: Record<EngineId, AgentSurface[] | null> = {
  * One row in the sidebar the previous window used, and the shape the session
  * filter still reads.
  *
- * The backend still has three engines. Claude and Codex each have a GUI
- * transcript surface and a CLI one.
+ * The backend still has three engines. Claude is one unified surface across
+ * Desktop and CLI; Codex still exposes a GUI transcript surface and a CLI one.
  */
 export interface AgentTab {
   id: string
@@ -43,19 +43,21 @@ export interface AgentTab {
 
 export const AGENT_TABS: AgentTab[] = [
   { id: 'dsh', engine: 'dsh', surface: null, name: 'DSH' },
-  { id: 'claude-gui', engine: 'claude', surface: 'gui', name: 'CC GUI' },
-  { id: 'claude-cli', engine: 'claude', surface: 'cli', name: 'CC CLI' },
+  { id: 'claude', engine: 'claude', surface: null, name: 'Claude Code' },
   { id: 'codex-gui', engine: 'codex', surface: 'gui', name: 'Codex GUI' },
   { id: 'codex-cli', engine: 'codex', surface: 'cli', name: 'Codex CLI' },
   { id: 'opencode', engine: 'opencode', surface: null, name: 'OpenCode' },
   { id: 'grok', engine: 'grok', surface: null, name: 'Grok' },
-  { id: 'antigravity', engine: 'antigravity', surface: null, name: 'Antigravity CLI' },
+  { id: 'antigravity', engine: 'antigravity', surface: null, name: 'Antigravity' },
 ]
 
 export type AgentTabId = (typeof AGENT_TABS)[number]['id']
 
 /** The tab a page id names. The id is the source of truth on the wire. */
 export function agentTab(id: string): AgentTab {
+  if (id === 'claude-gui' || id === 'claude-cli') {
+    return AGENT_TABS.find((tab) => tab.id === 'claude') ?? AGENT_TABS[0]!
+  }
   return AGENT_TABS.find((tab) => tab.id === id) ?? AGENT_TABS[0]!
 }
 
@@ -92,7 +94,7 @@ export const AGENTS: { engine: EngineId; name: string }[] = [
   { engine: 'codex', name: 'Codex' },
   { engine: 'opencode', name: 'OpenCode' },
   { engine: 'grok', name: 'Grok' },
-  { engine: 'antigravity', name: 'Antigravity CLI' },
+  { engine: 'antigravity', name: 'Antigravity' },
 ]
 
 /** Whether two pages point at the same place. */
