@@ -236,7 +236,8 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
     };
     let decoded = percent_decode(&rest);
     #[cfg(windows)]
-    {
+    let decoded = {
+        let mut decoded = decoded;
         let bytes = decoded.as_bytes();
         if bytes.len() >= 3
             && bytes[0] == b'/'
@@ -245,7 +246,8 @@ fn file_uri_to_path(uri: &str) -> Option<String> {
         {
             decoded.remove(0);
         }
-    }
+        decoded
+    };
     Some(normalize_path_text(&decoded))
 }
 
