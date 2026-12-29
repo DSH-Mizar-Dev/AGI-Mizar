@@ -1460,8 +1460,8 @@ impl ClaudeEngine {
         // session, approvals do come to the phone.
         if let Some(id) = &session {
             let driven_by_child = self.state().children.contains_key(id);
-            let skip_for_desktop_gui = !driven_by_child
-                && self.is_desktop_session(&SessionKey::new(EngineId::Claude, id));
+            let skip_for_desktop_gui =
+                !driven_by_child && self.is_desktop_session(&SessionKey::new(EngineId::Claude, id));
             if skip_for_desktop_gui {
                 return None;
             }
@@ -2498,11 +2498,7 @@ impl Engine for ClaudeEngine {
         Ok(())
     }
 
-    async fn archive(
-        &self,
-        session: &SessionKey,
-        stop_activity: bool,
-    ) -> Result<(), EngineError> {
+    async fn archive(&self, session: &SessionKey, stop_activity: bool) -> Result<(), EngineError> {
         if session.engine != EngineId::Claude {
             return Err(EngineError::UnknownSession(session.clone()));
         }
@@ -2795,8 +2791,7 @@ mod tests {
         while Instant::now() < deadline {
             let value: Value =
                 serde_json::from_str(&std::fs::read_to_string(&card_path).unwrap()).unwrap();
-            if value.get("lastAssistantUuid").and_then(Value::as_str)
-                == Some("assistant-tail-uuid")
+            if value.get("lastAssistantUuid").and_then(Value::as_str) == Some("assistant-tail-uuid")
             {
                 updated = true;
             }

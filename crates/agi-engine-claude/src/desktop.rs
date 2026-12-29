@@ -450,7 +450,10 @@ pub fn sync_session_card(
             .and_then(Value::as_i64)
             .unwrap_or(0);
         if update.last_activity_at > existing_at {
-            map.insert("lastActivityAt".to_string(), Value::from(update.last_activity_at));
+            map.insert(
+                "lastActivityAt".to_string(),
+                Value::from(update.last_activity_at),
+            );
         }
         if let Some(uuid) = &update.last_assistant_uuid {
             map.insert("lastAssistantUuid".to_string(), Value::from(uuid.clone()));
@@ -476,10 +479,7 @@ pub fn sync_session_card(
         return Err("refusing to create a desktop card for an empty or temporary cwd".to_string());
     }
     let cli_session_id = update.cli_session_id.trim();
-    if cli_session_id.is_empty()
-        || cli_session_id.contains('/')
-        || cli_session_id.contains('\\')
-    {
+    if cli_session_id.is_empty() || cli_session_id.contains('/') || cli_session_id.contains('\\') {
         return Err("invalid Claude session id for a desktop card".to_string());
     }
     let now = now_ms();
@@ -781,11 +781,7 @@ mod tests {
         let account = root.join("org-1").join("acct-1");
         std::fs::create_dir_all(&account).unwrap();
         // A sibling profile-origin marker is enough to identify the account dir.
-        std::fs::write(
-            root.join("org-1").join("acct-1.profile-origin.json"),
-            "{}",
-        )
-        .unwrap();
+        std::fs::write(root.join("org-1").join("acct-1.profile-origin.json"), "{}").unwrap();
         assert_eq!(
             find_target_account_dir(std::slice::from_ref(&root)),
             Some(account.clone())
@@ -866,10 +862,7 @@ mod tests {
         existing.insert("toolSurfaceSnapshot".into(), Value::from("tools"));
         existing.insert("postTurnSummary".into(), Value::from("summary"));
         for index in 0..36 {
-            existing.insert(
-                format!("unknownField{index}"),
-                Value::from(index),
-            );
+            existing.insert(format!("unknownField{index}"), Value::from(index));
         }
         assert!(existing.len() >= 48);
         std::fs::write(
@@ -935,7 +928,10 @@ mod tests {
     fn missing_desktop_account_is_cleanly_absent() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(find_target_account_dir(&[dir.path().join("missing")]), None);
-        assert_eq!(find_existing_card_path(&[dir.path().join("missing")], "x"), None);
+        assert_eq!(
+            find_existing_card_path(&[dir.path().join("missing")], "x"),
+            None
+        );
     }
 
     #[cfg(target_os = "macos")]

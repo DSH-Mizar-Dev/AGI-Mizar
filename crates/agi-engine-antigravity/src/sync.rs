@@ -73,8 +73,7 @@ fn run_backup_with_limit(
     label: &str,
     max_busy_retries: u32,
 ) -> Result<(), String> {
-    let backup =
-        Backup::new(src, dst).map_err(|error| format!("backup {label}: {error}"))?;
+    let backup = Backup::new(src, dst).map_err(|error| format!("backup {label}: {error}"))?;
     let mut busy_retries = 0u32;
     loop {
         match backup

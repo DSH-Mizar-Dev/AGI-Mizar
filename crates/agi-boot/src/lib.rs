@@ -908,9 +908,7 @@ fn build_claude() -> Arc<ClaudeEngine> {
             // The discovered path, not the bare name: a Finder-launched app's
             // PATH is launchd's, and "claude" would not resolve there even
             // though the file exists.
-            agi_engine_claude::ClaudeEngine::for_local_binary(
-                path.to_string_lossy().to_string(),
-            )
+            agi_engine_claude::ClaudeEngine::for_local_binary(path.to_string_lossy().to_string())
         }
         None => {
             tracing::info!("claude not found — transcripts readable, prompts are not");
