@@ -141,7 +141,7 @@ pub fn records_from_turns(turns: &[Value]) -> Vec<Record> {
             .cloned()
             .unwrap_or_default();
 
-        let mut last_assistant: Option<(i64, String)> = None;
+        let mut assistant_count = 0usize;
         let mut step = 0u32;
 
         for (item_index, item) in items.iter().enumerate() {
@@ -162,13 +162,19 @@ pub fn records_from_turns(turns: &[Value]) -> Vec<Record> {
                         });
                     }
                 }
-                // Only the last thing the model said in a finished turn is the
-                // turn's message; earlier ones are the model thinking out loud
-                // between tool calls.
                 "agentMessage" => {
                     if let Some(text) = item.get("text").and_then(Value::as_str) {
                         if !text.trim().is_empty() {
-                            last_assistant = Some((seq, text.to_string()));
+                            records.push(Record {
+                                seq,
+                                time: started_ms,
+                                turn: Some(turn_number),
+                                step: None,
+                                kind: RecordKind::AssistantMessage,
+                                text: Some(text.to_string()),
+                                tool: None,
+                            });
+                            assistant_count += 1;
                         }
                     }
                 }
@@ -211,17 +217,7 @@ pub fn records_from_turns(turns: &[Value]) -> Vec<Record> {
             .and_then(Value::as_str)
             .unwrap_or("completed");
         if status != "inProgress" {
-            if let Some((seq, text)) = last_assistant {
-                records.push(Record {
-                    seq,
-                    time: started_ms,
-                    turn: Some(turn_number),
-                    step: None,
-                    kind: RecordKind::AssistantMessage,
-                    text: Some(text),
-                    tool: None,
-                });
-            } else if status == "failed" {
+            if status == "failed" && assistant_count == 0 {
                 // A turn whose model never ran has no message. Rendering nothing
                 // makes a failure indistinguishable from a hang.
                 let message = turn
@@ -419,22 +415,36 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_agent_message_is_the_turn_message() {
+    fn all_agent_messages_are_emitted_during_an_in_progress_turn() {
         let turns = vec![json!({
-            "id": "t1", "status": "completed", "startedAt": 1i64,
+            "id": "t1", "status": "inProgress", "startedAt": 1i64,
             "items": [
-                { "type": "agentMessage", "text": "thinking" },
+                { "type": "agentMessage", "text": "report one" },
                 { "type": "commandExecution", "id": "c1", "command": "ls" },
-                { "type": "agentMessage", "text": "done" }
+                { "type": "agentMessage", "text": "report two" }
             ]
         })];
         let records = records_from_turns(&turns);
-        let assistant: Vec<&Record> = records
+        let assistants: Vec<&Record> = records
             .iter()
             .filter(|record| record.kind == RecordKind::AssistantMessage)
             .collect();
-        assert_eq!(assistant.len(), 1);
-        assert_eq!(assistant[0].text.as_deref(), Some("done"));
+        assert_eq!(
+            assistants
+                .iter()
+                .map(|record| record.text.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("report one"), Some("report two")]
+        );
+        let tool_seq = records
+            .iter()
+            .find(|record| record.kind == RecordKind::ToolCall)
+            .unwrap()
+            .seq;
+        assert!(assistants[0].seq < tool_seq && tool_seq < assistants[1].seq);
+        assert!(records
+            .iter()
+            .all(|record| record.kind != RecordKind::TurnEnd));
     }
 
     #[test]

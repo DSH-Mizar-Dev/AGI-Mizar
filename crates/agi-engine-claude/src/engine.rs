@@ -2661,9 +2661,9 @@ mod tests {
             .iter()
             .any(|record| record.kind == RecordKind::ToolResult));
         assert!(open.iter().all(|record| record.kind != RecordKind::TurnEnd));
-        assert!(open
-            .iter()
-            .all(|record| record.kind != RecordKind::AssistantMessage));
+        assert!(open.iter().any(|record| {
+            record.kind == RecordKind::AssistantMessage && record.text.as_deref() == Some("done")
+        }));
 
         engine.state().active.remove(&key.id);
         engine.sync_live_records(&key.id, false);
@@ -2671,7 +2671,7 @@ mod tests {
         assert!(closed.windows(2).all(|pair| pair[0].seq < pair[1].seq));
         assert!(closed
             .iter()
-            .any(|record| record.kind == RecordKind::AssistantMessage));
+            .all(|record| record.kind != RecordKind::AssistantMessage));
         assert!(closed
             .iter()
             .any(|record| record.kind == RecordKind::TurnEnd));
@@ -2686,5 +2686,65 @@ mod tests {
 
         engine.sync_live_records(&key.id, false);
         assert!(appended(&drain(&mut rx)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn running_text_blocks_are_emitted_incrementally_without_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "bbbb1111-2222-3333-4444-555566667777";
+        let engine = ClaudeEngine::new(dir.path(), "claude");
+        let mut rx = engine.subscribe();
+        write_transcript(dir.path(), session_id, "");
+        engine.state().emitted_seq.insert(session_id.to_string(), 0);
+        engine.state().active.insert(session_id.to_string());
+
+        let first = format!(
+            "{}{}",
+            user_line("check this", "2026-10-27T05:00:00Z"),
+            assistant_line(
+                json!([
+                    { "type": "text", "text": "first report" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } },
+                    { "type": "text", "text": "checking files" }
+                ]),
+                "2026-10-27T05:00:01Z"
+            )
+        );
+        write_transcript(dir.path(), session_id, &first);
+        engine.sync_live_records(session_id, false);
+        let first_events = appended(&drain(&mut rx));
+        let expected = transcript::parse(&first, true).records;
+        assert_eq!(first_events, expected);
+        assert_eq!(
+            first_events
+                .iter()
+                .filter(|record| record.kind == RecordKind::AssistantMessage)
+                .filter_map(|record| record.text.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["first report", "checking files"]
+        );
+
+        let addition = assistant_line(
+            json!([{ "type": "text", "text": "third report" }]),
+            "2026-10-27T05:00:02Z",
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("proj").join(format!("{session_id}.jsonl")))
+            .unwrap()
+            .write_all(addition.as_bytes())
+            .unwrap();
+        engine.sync_live_records(session_id, false);
+        let appended_live = appended(&drain(&mut rx));
+        assert_eq!(appended_live.len(), 1);
+        assert_eq!(appended_live[0].text.as_deref(), Some("third report"));
+        engine.sync_live_records(session_id, false);
+        assert!(appended(&drain(&mut rx)).is_empty());
+
+        engine.state().active.remove(session_id);
+        engine.sync_live_records(session_id, false);
+        let closed = appended(&drain(&mut rx));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].kind, RecordKind::TurnEnd);
     }
 }

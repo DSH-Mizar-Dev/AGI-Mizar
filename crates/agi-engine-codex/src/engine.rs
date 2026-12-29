@@ -1257,14 +1257,26 @@ impl CodexEngine {
                     .gui_records
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let last = cache
-                    .get(&session.id)
+                let previous = cache.get(&session.id);
+                let last = previous
                     .and_then(|records| records.last())
                     .map(|record| record.seq)
                     .unwrap_or(0);
+                let previous_assistant: Vec<(i64, Option<String>)> = previous
+                    .into_iter()
+                    .flatten()
+                    .filter(|record| record.kind == RecordKind::AssistantMessage)
+                    .map(|record| (record.seq, record.text.clone()))
+                    .collect();
                 let fresh = incoming
                     .iter()
-                    .filter(|record| record.seq > last)
+                    .filter(|record| {
+                        record.seq > last
+                            || (record.kind == RecordKind::AssistantMessage
+                                && previous_assistant
+                                    .iter()
+                                    .any(|(seq, text)| *seq == record.seq && text != &record.text))
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 cache.insert(session.id.clone(), incoming);
@@ -2787,6 +2799,42 @@ mod tests {
         assert!(records.iter().any(|record| {
             record.kind == RecordKind::UserMessage && record.text.as_deref() == Some("hello")
         }));
+    }
+
+    #[test]
+    fn gui_snapshot_emits_growth_of_an_existing_assistant_record() {
+        let engine = engine();
+        let key = desktop_session(&engine);
+        let mut events = engine.events.subscribe();
+        let snapshot = |text: &str| {
+            json!({
+                "turns": [{
+                    "id": "t1",
+                    "status": "inProgress",
+                    "items": [{ "type": "agentMessage", "text": text }]
+                }],
+                "requests": []
+            })
+        };
+        engine.apply_gui_snapshot(&key, &snapshot("Stage update"));
+        while events.try_recv().is_ok() {}
+
+        engine.apply_gui_snapshot(&key, &snapshot("Stage update with details"));
+        let event = events
+            .try_recv()
+            .expect("same-seq body growth is forwarded");
+        match event {
+            EngineEvent::RecordAppended { record, .. } => {
+                assert_eq!(record.kind, RecordKind::AssistantMessage);
+                assert_eq!(record.text.as_deref(), Some("Stage update with details"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        engine.apply_gui_snapshot(&key, &snapshot("Stage update with details"));
+        assert!(
+            events.try_recv().is_err(),
+            "an unchanged snapshot is not replayed"
+        );
     }
 
     #[test]

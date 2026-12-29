@@ -1380,8 +1380,9 @@ impl Core {
                 .unwrap_or_default();
             (running, pending, records)
         };
+        let pending_work = self.has_pending_work(session, &records);
         self.narrative
-            .reconcile_session(session, running, pending, &records);
+            .reconcile_session(session, running, pending, pending_work, &records);
     }
 
     /// Same repair as [`Self::reconcile_narrative`], using `records` instead of the cache.
@@ -1399,8 +1400,9 @@ impl Core {
                 .any(|interaction| interaction.session.as_ref() == Some(session));
             (running, pending)
         };
+        let pending_work = self.has_pending_work(session, records);
         self.narrative
-            .reconcile_session(session, running, pending, records);
+            .reconcile_session(session, running, pending, pending_work, records);
     }
 
     /// The open segment's macro line, when it has one.
@@ -3295,6 +3297,12 @@ impl Core {
         }
     }
 
+    fn has_pending_work(&self, session: &SessionKey, records: &[Record]) -> bool {
+        let mut facts = agi_layout::Facts::default();
+        self.add_waiting(session, records, &mut facts);
+        !facts.subagents.is_empty() || !facts.jobs.is_empty()
+    }
+
     fn store_write(&self) -> std::sync::RwLockWriteGuard<'_, Store> {
         self.store
             .write()
@@ -3321,6 +3329,15 @@ impl Core {
                 let finished = was_running && !session.running;
                 let now_running = session.running;
                 let key = session.key.clone();
+                let parent_to_reconcile =
+                    if finished && session.origin.as_deref() == Some("subagent") {
+                        session
+                            .parent
+                            .as_deref()
+                            .map(|parent| parent_session_key(session.key.engine, parent))
+                    } else {
+                        None
+                    };
                 let started_bridged =
                     !was_running && now_running && self.session_bridged(&session.key);
                 {
@@ -3349,6 +3366,9 @@ impl Core {
                 if !now_running {
                     self.reconcile_narrative(&key);
                 }
+                if let Some(parent) = parent_to_reconcile {
+                    self.reconcile_narrative(&parent);
+                }
                 // The lamp is the persistent bridge, but a session edge is still
                 // a cheap moment to re-announce it (and a Claude child starting
                 // or stopping can mean the bridge's own health moved).
@@ -3371,10 +3391,19 @@ impl Core {
                 }
             }
             EngineEvent::SessionRemoved(key) => {
-                let retain = self.narrative.retains(&key);
-                {
+                let parent_to_reconcile = {
                     let mut store = self.store_write();
-                    store.sessions.remove(&key);
+                    let removed = store.sessions.remove(&key);
+                    let parent = removed
+                        .as_ref()
+                        .filter(|session| session.origin.as_deref() == Some("subagent"))
+                        .and_then(|session| {
+                            session
+                                .parent
+                                .as_deref()
+                                .map(|parent| parent_session_key(session.key.engine, parent))
+                        });
+                    let retain = self.narrative.retains(&key);
                     if retain {
                         if let Some(records) = store.records.remove(&key) {
                             self.narrative.archive_records(&key, records);
@@ -3383,7 +3412,8 @@ impl Core {
                         store.records.remove(&key);
                     }
                     store.history_revisions.remove(&key);
-                }
+                    parent
+                };
                 self.bridged_turns
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3393,6 +3423,9 @@ impl Core {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .remove(&key);
                 self.publish(ApiEvent::SessionRemoved { session: key });
+                if let Some(parent) = parent_to_reconcile {
+                    self.reconcile_narrative(&parent);
+                }
                 // An archived session may have been the only running one.
                 if let Some(status) = self.status_of(engine) {
                     self.publish(ApiEvent::EngineStatus { status });
@@ -6587,6 +6620,30 @@ mod tests {
         }
     }
 
+    fn named_tool_call(seq: i64, turn: u32, call_id: &str, name: &str) -> Record {
+        Record {
+            tool: Some(agi_protocol::domain::ToolInfo {
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                arguments: None,
+                output: None,
+            }),
+            ..record(seq, turn, RecordKind::ToolCall, None)
+        }
+    }
+
+    fn named_tool_result(seq: i64, turn: u32, call_id: &str, output: &str) -> Record {
+        Record {
+            tool: Some(agi_protocol::domain::ToolInfo {
+                call_id: call_id.to_string(),
+                name: String::new(),
+                arguments: None,
+                output: Some(output.to_string()),
+            }),
+            ..record(seq, turn, RecordKind::ToolResult, None)
+        }
+    }
+
     #[test]
     fn a_running_tool_call_is_the_caller_when_nobody_named_one() {
         let core = Core::new(Vec::new());
@@ -6678,6 +6735,7 @@ mod tests {
 
         let facts = core.facts_for(&key, 1, &records);
         assert_eq!(facts.subagents, vec!["远程子代理 Windows（d1）"]);
+        assert!(core.has_pending_work(&key, &records));
         assert_eq!(agi_layout::gate(&facts), Some(agi_layout::State::Waiting));
     }
 
@@ -6691,6 +6749,7 @@ mod tests {
 
         let facts = core.facts_for(&key, 1, &records);
         assert!(facts.subagents.is_empty(), "{:?}", facts.subagents);
+        assert!(!core.has_pending_work(&key, &records));
         assert_eq!(agi_layout::gate(&facts), None);
     }
 
@@ -6730,6 +6789,178 @@ mod tests {
         assert_eq!(agi_layout::gate(&facts), Some(agi_layout::State::Waiting));
     }
 
+    #[tokio::test]
+    async fn staged_reports_survive_pending_reconcile_and_finish_after_child_exit() {
+        let core = Core::new(Vec::new());
+        let parent_key = SessionKey::new(EngineId::Opencode, "parent-stages");
+        let child_key = SessionKey::new(EngineId::Opencode, "child-stages");
+        let mut parent = Session::bare(parent_key.clone(), 0);
+        parent.running = true;
+        let mut child = Session::bare(child_key.clone(), 0);
+        child.origin = Some("subagent".to_string());
+        child.parent = Some(parent_key.raw().to_string());
+        child.running = true;
+        core.on_engine_event(
+            EngineId::Opencode,
+            EngineEvent::SessionUpdated(parent.clone()),
+        );
+        core.on_engine_event(
+            EngineId::Opencode,
+            EngineEvent::SessionUpdated(child.clone()),
+        );
+
+        let append = |record| {
+            core.on_engine_event(
+                EngineId::Opencode,
+                EngineEvent::RecordAppended {
+                    session: parent_key.clone(),
+                    record,
+                },
+            );
+        };
+        append(record(1, 1, RecordKind::TurnStart, None));
+        append(record(
+            2,
+            1,
+            RecordKind::UserMessage,
+            Some("完成工作并汇报"),
+        ));
+        append(named_tool_call(3, 1, "read-1", "read"));
+        append(named_tool_result(4, 1, "read-1", "文件已检查"));
+        append(record(
+            5,
+            1,
+            RecordKind::AssistantMessage,
+            Some("阶段汇报一"),
+        ));
+        append(named_tool_call(6, 1, "child-1", "subagent"));
+        append(record(
+            7,
+            1,
+            RecordKind::AssistantMessage,
+            Some("阶段汇报二"),
+        ));
+        append(record(8, 1, RecordKind::TurnEnd, Some("pending")));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        parent.running = false;
+        core.on_engine_event(
+            EngineId::Opencode,
+            EngineEvent::SessionUpdated(parent.clone()),
+        );
+        let held = core.narrative_snapshot(&parent_key);
+        assert_eq!(held.segments.len(), 2);
+        assert_eq!(
+            held.segments[0].phase,
+            agi_protocol::NarrativePhase::Completed
+        );
+        assert_eq!(
+            held.segments[1].phase,
+            agi_protocol::NarrativePhase::Running
+        );
+        assert!(held.segments[1].ended_at.is_none());
+        let answer = held
+            .active_answer
+            .expect("the visible stage report is retained");
+        assert_eq!(answer.text, "阶段汇报二");
+        assert!(!answer.final_);
+
+        parent.running = true;
+        core.on_engine_event(
+            EngineId::Opencode,
+            EngineEvent::SessionUpdated(parent.clone()),
+        );
+        append(record(9, 2, RecordKind::TurnStart, None));
+        append(named_tool_call(10, 2, "shell-2", "bash"));
+        append(named_tool_result(11, 2, "shell-2", "验证通过"));
+        append(record(
+            12,
+            2,
+            RecordKind::AssistantMessage,
+            Some("阶段汇报三"),
+        ));
+        append(record(13, 2, RecordKind::TurnEnd, Some("pending")));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        parent.running = false;
+        core.on_engine_event(EngineId::Opencode, EngineEvent::SessionUpdated(parent));
+        let before_child_exit = core.narrative_snapshot(&parent_key);
+        let answer = before_child_exit
+            .active_answer
+            .expect("the newest report stays visible while the child runs");
+        assert_eq!(answer.text, "阶段汇报三");
+        assert!(!answer.final_);
+
+        child.running = false;
+        core.on_engine_event(EngineId::Opencode, EngineEvent::SessionUpdated(child));
+        let settled = core.narrative_snapshot(&parent_key);
+        assert_eq!(
+            settled.segments.last().unwrap().phase,
+            agi_protocol::NarrativePhase::Completed
+        );
+        assert_eq!(
+            settled
+                .active_answer
+                .as_ref()
+                .map(|answer| answer.text.as_str()),
+            Some("阶段汇报三")
+        );
+        assert!(settled.active_answer.unwrap().final_);
+        let reports: Vec<String> = core
+            .store_read()
+            .records
+            .get(&parent_key)
+            .unwrap()
+            .iter()
+            .filter(|record| record.kind == RecordKind::AssistantMessage)
+            .filter_map(|record| record.text.clone())
+            .collect();
+        assert_eq!(reports, vec!["阶段汇报一", "阶段汇报二", "阶段汇报三"]);
+    }
+
+    #[test]
+    fn removing_a_subagent_reconciles_its_parent() {
+        let core = Core::new(Vec::new());
+        let parent_key = SessionKey::new(EngineId::Dsh, "parent-removed-child");
+        let child_key = SessionKey::new(EngineId::Dsh, "child-removed");
+        let parent = Session::bare(parent_key.clone(), 0);
+        let mut child = session(EngineId::Dsh, "child-removed", Some("subagent"));
+        child.parent = Some(parent_key.raw().to_string());
+        child.running = true;
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(parent));
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionUpdated(child));
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: parent_key.clone(),
+                record: record(1, 1, RecordKind::UserMessage, Some("完成委派")),
+            },
+        );
+        core.on_engine_event(
+            EngineId::Dsh,
+            EngineEvent::RecordAppended {
+                session: parent_key.clone(),
+                record: record(2, 1, RecordKind::AssistantMessage, Some("最终汇报")),
+            },
+        );
+        core.reconcile_narrative(&parent_key);
+        assert_eq!(
+            core.narrative_snapshot(&parent_key).segments[0].phase,
+            agi_protocol::NarrativePhase::Starting
+        );
+        assert!(core.narrative_snapshot(&parent_key).segments[0]
+            .ended_at
+            .is_none());
+
+        core.on_engine_event(EngineId::Dsh, EngineEvent::SessionRemoved(child_key));
+        let snapshot = core.narrative_snapshot(&parent_key);
+        assert_eq!(
+            snapshot.segments[0].phase,
+            agi_protocol::NarrativePhase::Completed
+        );
+        assert!(snapshot.active_answer.unwrap().final_);
+    }
+
     #[test]
     fn a_background_job_keeps_the_turn_open_until_its_notice() {
         let core = Core::new(Vec::new());
@@ -6738,6 +6969,7 @@ mod tests {
 
         let facts = core.facts_for(&key, 1, &started);
         assert_eq!(facts.jobs, vec!["后台任务 bash-300"]);
+        assert!(core.has_pending_work(&key, &started));
         assert_eq!(agi_layout::gate(&facts), Some(agi_layout::State::Waiting));
 
         let finished = vec![
@@ -6753,6 +6985,7 @@ mod tests {
 
         let facts = core.facts_for(&key, 1, &finished);
         assert!(facts.jobs.is_empty(), "{:?}", facts.jobs);
+        assert!(!core.has_pending_work(&key, &finished));
     }
 
     #[test]
@@ -7246,6 +7479,12 @@ fn looks_failed(output: &str) -> bool {
         .iter()
         .any(|p| head.starts_with(p))
         || head.contains("exit code 1")
+}
+
+fn parent_session_key(engine: EngineId, parent: &str) -> SessionKey {
+    parent
+        .parse::<SessionKey>()
+        .unwrap_or_else(|_| SessionKey::new(engine, parent))
 }
 
 /// The background jobs a turn started and has not seen finish.

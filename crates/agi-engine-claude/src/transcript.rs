@@ -53,12 +53,8 @@ struct TurnAccum {
     start_ms: i64,
     /// Latest timestamp seen in this turn, for the end marker.
     last_ms: i64,
-    /// `offset * 10` of the turn's last timestamped line. Slot 9 on that line is
-    /// the end marker, so the marker stays above the line's other records and
-    /// below the next line.
+    /// Highest record sequence seen in this turn. The end marker follows it.
     last_seq: i64,
-    /// The last thing the model said in this turn.
-    last_assistant: Option<(i64, String)>,
 }
 
 /// Parse a transcript.
@@ -117,7 +113,6 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                 start_ms: time,
                 last_ms: time,
                 last_seq: seq_base,
-                last_assistant: None,
             });
             if let Some(text) = text {
                 out.records.push(Record {
@@ -139,7 +134,7 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
         };
         if time > 0 {
             turn.last_ms = time;
-            turn.last_seq = seq_base;
+            turn.last_seq = turn.last_seq.max(seq_base);
         }
 
         match value.get("type").and_then(Value::as_str) {
@@ -160,8 +155,11 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                             if slot == 9 {
                                 slot += 1;
                             }
+                            let seq = seq_base + slot;
+                            slot += 1;
+                            turn.last_seq = turn.last_seq.max(seq);
                             out.records.push(Record {
-                                seq: seq_base + slot,
+                                seq,
                                 time,
                                 turn: Some(turn.number),
                                 step: None,
@@ -185,15 +183,25 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                                     output: None,
                                 }),
                             });
-                            slot += 1;
                         }
                         Some("text") => {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
                                 if !text.trim().is_empty() {
-                                    // Only the last thing said in a turn becomes
-                                    // the turn's message; earlier text is the
-                                    // model narrating between tool calls.
-                                    turn.last_assistant = Some((seq_base + 1, text.to_string()));
+                                    if slot == 9 {
+                                        slot += 1;
+                                    }
+                                    let seq = seq_base + slot;
+                                    slot += 1;
+                                    turn.last_seq = turn.last_seq.max(seq);
+                                    out.records.push(Record {
+                                        seq,
+                                        time,
+                                        turn: Some(turn.number),
+                                        step: None,
+                                        kind: RecordKind::AssistantMessage,
+                                        text: Some(text.to_string()),
+                                        tool: None,
+                                    });
                                 }
                             }
                         }
@@ -220,6 +228,7 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
                         ),
                         _ => None,
                     });
+                    turn.last_seq = turn.last_seq.max(seq_base + 2);
                     out.records.push(Record {
                         seq: seq_base + 2,
                         time,
@@ -263,20 +272,8 @@ pub fn parse(text: &str, running: bool) -> ParsedTranscript {
         if open {
             continue;
         }
-        if let Some((seq, text)) = &turn.last_assistant {
-            out.records.push(Record {
-                seq: *seq,
-                time: turn.last_ms,
-                turn: Some(turn.number),
-                step: None,
-                kind: RecordKind::AssistantMessage,
-                text: Some(text.clone()),
-                tool: None,
-            });
-        }
-        // `last_seq` is already `offset * 10`. Adding the slot keeps the marker
-        // on that line (`seq = offset * 10 + slot`). Multiplying again would
-        // place it after later turns and break an incremental cursor.
+        // Keep the marker after every content block, even when a line has more
+        // blocks than fit before the conventional end-marker slot.
         out.records.push(Record {
             seq: turn.last_seq + 9,
             time: turn.last_ms,
@@ -581,27 +578,104 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_text_of_a_turn_is_its_message() {
+    fn every_text_block_is_a_message_even_while_the_turn_is_open() {
         let text = format!(
-            "{}{}{}",
+            "{}{}",
             prompt("do it", "2026-10-27T05:00:00Z"),
             assistant(
-                json!([{ "type": "text", "text": "starting" }]),
-                "2026-10-27T05:00:01Z"
-            ),
-            assistant(
-                json!([{ "type": "text", "text": "done" }]),
+                json!([
+                    { "type": "text", "text": "starting" },
+                    { "type": "thinking", "thinking": "internal" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } },
+                    { "type": "text", "text": "checking the result" }
+                ]),
                 "2026-10-27T05:00:09Z"
             )
         );
-        let parsed = parse(&text, false);
+        let parsed = parse(&text, true);
         let messages: Vec<&Record> = parsed
             .records
             .iter()
             .filter(|record| record.kind == RecordKind::AssistantMessage)
             .collect();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].text.as_deref(), Some("done"));
+        assert_eq!(
+            messages
+                .iter()
+                .map(|record| record.text.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("starting"), Some("checking the result")]
+        );
+        assert!(
+            messages[0].seq
+                < parsed
+                    .records
+                    .iter()
+                    .find(|record| record.kind == RecordKind::ToolCall)
+                    .unwrap()
+                    .seq
+        );
+        assert!(
+            parsed
+                .records
+                .iter()
+                .find(|record| record.kind == RecordKind::ToolCall)
+                .unwrap()
+                .seq
+                < messages[1].seq
+        );
+        assert!(parsed.records.iter().any(|record| {
+            record.kind == RecordKind::ToolCall && record.tool.as_ref().unwrap().name == "Bash"
+        }));
+        let mut seqs: Vec<i64> = parsed.records.iter().map(|record| record.seq).collect();
+        let total = seqs.len();
+        seqs.sort_unstable();
+        seqs.dedup();
+        assert_eq!(
+            seqs.len(),
+            total,
+            "assistant and tool slots must not collide"
+        );
+        assert!(parsed
+            .records
+            .iter()
+            .all(|record| { record.text.as_deref() != Some("internal") }));
+        assert!(parsed
+            .records
+            .iter()
+            .all(|record| record.kind != RecordKind::TurnEnd));
+    }
+
+    #[test]
+    fn turn_end_sequence_follows_all_text_and_tool_slots() {
+        let text = format!(
+            "{}{}",
+            prompt("many blocks", "2026-10-27T05:00:00Z"),
+            assistant(
+                json!([
+                    { "type": "text", "text": "a" },
+                    { "type": "tool_use", "id": "t1", "name": "Bash", "input": {} },
+                    { "type": "text", "text": "b" },
+                    { "type": "tool_use", "id": "t2", "name": "Bash", "input": {} },
+                    { "type": "text", "text": "c" },
+                    { "type": "tool_use", "id": "t3", "name": "Bash", "input": {} },
+                    { "type": "text", "text": "d" },
+                    { "type": "tool_use", "id": "t4", "name": "Bash", "input": {} },
+                    { "type": "text", "text": "e" }
+                ]),
+                "2026-10-27T05:00:01Z"
+            )
+        );
+        let parsed = parse(&text, false);
+        assert_eq!(
+            parsed.records.last().map(|record| record.kind),
+            Some(RecordKind::TurnEnd)
+        );
+        let end = parsed.records.last().unwrap().seq;
+        assert!(parsed
+            .records
+            .iter()
+            .take(parsed.records.len() - 1)
+            .all(|record| record.seq < end));
     }
 
     #[test]

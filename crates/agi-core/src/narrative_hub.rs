@@ -313,6 +313,7 @@ impl NarrativeHub {
         session: &SessionKey,
         session_running: bool,
         has_pending_interaction: bool,
+        has_pending_work: bool,
         records: &[Record],
     ) -> bool {
         let saved = {
@@ -326,11 +327,15 @@ impl NarrativeHub {
                     &mut slot.history.active_answer,
                     session_running,
                     has_pending_interaction,
+                    has_pending_work,
                     records,
                 );
-                let machine_changed =
-                    slot.machine
-                        .reconcile_idle(session_running, has_pending_interaction, records);
+                let machine_changed = slot.machine.reconcile_idle(
+                    session_running,
+                    has_pending_interaction,
+                    has_pending_work,
+                    records,
+                );
                 if !history_changed && !machine_changed {
                     return false;
                 }
@@ -352,6 +357,7 @@ impl NarrativeHub {
             &mut stored.active_answer,
             session_running,
             has_pending_interaction,
+            has_pending_work,
             records,
         ) {
             return false;
@@ -993,7 +999,7 @@ mod tests {
             .save_snapshot(&session, &corrupted_snapshot("截至 **22:53"))
             .unwrap();
 
-        let changed = hub.reconcile_session(&session, false, false, &session_records(&full));
+        let changed = hub.reconcile_session(&session, false, false, false, &session_records(&full));
         assert!(changed, "the three corruptions are a real edit");
 
         let healed = store
@@ -1055,7 +1061,7 @@ mod tests {
         );
         assert!(view.segments.iter().all(|segment| !live(segment.phase)));
 
-        assert!(!hub.reconcile_session(&session, false, false, &session_records(&full)));
+        assert!(!hub.reconcile_session(&session, false, false, false, &session_records(&full)));
         assert_eq!(
             store.load_snapshot(&session).unwrap().revision,
             13,
