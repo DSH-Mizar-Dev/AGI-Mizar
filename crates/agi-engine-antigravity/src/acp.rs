@@ -44,9 +44,21 @@ impl AcpClient {
     /// reader task, before the next response line is dispatched. That ordering
     /// is what lets a `session/load` caller observe every replayed update as
     /// soon as its JSON-RPC response arrives.
-    pub async fn spawn(binary: PathBuf, on_notification: NotificationSink) -> Result<Self, String> {
-        let mut child = Command::new(&binary)
-            .args(["acp", "--stdio", "--disable-telemetry"])
+    pub async fn spawn(
+        binary: PathBuf,
+        gemini_dir: Option<PathBuf>,
+        on_notification: NotificationSink,
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&binary);
+        command.arg("acp").arg("--stdio").arg("--disable-telemetry");
+        if let Some(directory) = gemini_dir {
+            command
+                .arg("--gemini-dir")
+                .arg(directory)
+                .arg("--app-data-dir")
+                .arg("antigravity-cli");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

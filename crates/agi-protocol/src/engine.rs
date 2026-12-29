@@ -59,7 +59,7 @@ impl EngineId {
             Self::Codex => "Codex",
             Self::Opencode => "OpenCode",
             Self::Grok => "Grok",
-            Self::Antigravity => "Antigravity CLI",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -196,6 +196,6 @@ mod tests {
         assert_eq!(EngineId::Dsh.label(), "DSH");
         assert_eq!(EngineId::Opencode.label(), "OpenCode");
         assert_eq!(EngineId::Grok.label(), "Grok");
-        assert_eq!(EngineId::Antigravity.label(), "Antigravity CLI");
+        assert_eq!(EngineId::Antigravity.label(), "Antigravity");
     }
 }

@@ -171,6 +171,34 @@ pub fn antigravity_skills_home() -> PathBuf {
     home().join(".gemini/config")
 }
 
+/// Where the Antigravity Desktop App keeps its conversation databases.
+///
+/// `AGI_AGY_APP_HOME` overrides the default app home, which keeps tests and
+/// portable installs away from the real `~/.gemini/antigravity` directory.
+pub fn antigravity_app_home() -> PathBuf {
+    if let Some(directory) = std::env::var_os("AGI_AGY_APP_HOME") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    home().join(".gemini/antigravity")
+}
+
+/// The isolated `--gemini-dir` used when the CLI mirrors the desktop App.
+///
+/// `AGI_AGY_MIRROR_DIR` overrides the default location under the app's data
+/// directory. The CLI's own state lives in `<mirror>/antigravity-cli` so it
+/// never touches the App's v3 conversation database or the legacy
+/// `~/.gemini/antigravity-cli` sessions.
+pub fn antigravity_mirror_gemini_dir() -> PathBuf {
+    if let Some(directory) = std::env::var_os("AGI_AGY_MIRROR_DIR") {
+        if !directory.is_empty() {
+            return PathBuf::from(directory);
+        }
+    }
+    data_dir().join("antigravity-mirror")
+}
+
 /// The machine's name, as a person would recognise it.
 pub fn host_name() -> String {
     #[cfg(windows)]

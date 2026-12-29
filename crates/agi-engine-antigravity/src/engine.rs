@@ -30,8 +30,10 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::acp::{AcpClient, AgentRequest};
+use crate::app_store::{self, AppSessionSummary, AppTranscriptSnapshot};
 use crate::project::{self, plan_publish, Projector, Thought, TurnTokens};
 use crate::store;
+use crate::sync;
 
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const DEFAULT_MODELS: [(&str, &str); 6] = [
@@ -51,6 +53,12 @@ const DEFAULT_MODELS: [(&str, &str); 6] = [
 pub struct AntigravityConfig {
     pub binary: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// Desktop App home (`~/.gemini/antigravity` by default in production).
+    pub app_home: Option<PathBuf>,
+    /// Root passed to `agy --gemini-dir` when mirroring the App.
+    pub mirror_gemini_dir: Option<PathBuf>,
+    /// Shared `~/.gemini/config` root for projects and skills.
+    pub config_home: Option<PathBuf>,
 }
 
 struct Pending {
@@ -100,6 +108,10 @@ struct SessionMeta {
     context: Option<ContextPressure>,
     parent: Option<String>,
     origin: Option<String>,
+    archived: bool,
+    app_running: bool,
+    app_steps: u64,
+    turns: Option<u32>,
 }
 
 impl SessionMeta {
@@ -115,6 +127,10 @@ impl SessionMeta {
             context: None,
             parent: None,
             origin: None,
+            archived: false,
+            app_running: false,
+            app_steps: 0,
+            turns: None,
         }
     }
 }
@@ -184,13 +200,17 @@ struct Cache {
     catalog: CatalogState,
     sessions: HashMap<String, SessionEntry>,
     turn_gen: HashMap<String, u64>,
+    watched_app: HashSet<String>,
+    gui_seen_seq: HashMap<String, i64>,
+    gui_seen_body: HashMap<String, HashMap<i64, u64>>,
+    gui_revised_at: HashMap<String, i64>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
         Self {
             connected: false,
-            detail: Some("Antigravity CLI is not connected".to_string()),
+            detail: Some("Antigravity is not connected".to_string()),
             running: HashSet::new(),
             replaying: HashSet::new(),
             archived: HashSet::new(),
@@ -204,6 +224,10 @@ impl Default for Cache {
             catalog: CatalogState::default(),
             sessions: HashMap::new(),
             turn_gen: HashMap::new(),
+            watched_app: HashSet::new(),
+            gui_seen_seq: HashMap::new(),
+            gui_seen_body: HashMap::new(),
+            gui_revised_at: HashMap::new(),
         }
     }
 }
@@ -264,8 +288,68 @@ impl AntigravityEngine {
         let _ = self.events.send(event);
     }
 
+    fn app_home(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.config.app_home {
+            return Some(path.clone());
+        }
+        // Isolation rule: an explicit CLI home without an explicit App home is
+        // a pure CLI test/portable install and must never inspect the real
+        // `~/.gemini/antigravity`.
+        if self.config.home.is_some() {
+            return None;
+        }
+        Some(agi_platform::antigravity_app_home())
+    }
+
+    fn app_sync_enabled(&self) -> bool {
+        self.app_home()
+            .map(|home| home.join("conversation_summaries.db").is_file())
+            .unwrap_or(false)
+    }
+
+    fn mirror_gemini_dir_path(&self) -> PathBuf {
+        if let Some(path) = &self.config.mirror_gemini_dir {
+            return path.clone();
+        }
+        if let Some(home) = &self.config.home {
+            if home.file_name().and_then(|name| name.to_str()) == Some("antigravity-cli") {
+                if let Some(parent) = home.parent() {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        agi_platform::antigravity_mirror_gemini_dir()
+    }
+
+    fn config_home_path(&self) -> PathBuf {
+        if let Some(path) = &self.config.config_home {
+            return path.clone();
+        }
+        if let Some(app) = &self.config.app_home {
+            if let Some(parent) = app.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return parent.join("config");
+                }
+            }
+        }
+        agi_platform::antigravity_skills_home()
+    }
+
     fn home(&self) -> PathBuf {
+        if self.app_sync_enabled() {
+            if let Some(home) = &self.config.home {
+                return home.clone();
+            }
+            return self.mirror_gemini_dir_path().join("antigravity-cli");
+        }
         self.config.home.clone().unwrap_or_else(store::cli_home)
+    }
+
+    fn client_slot(&self) -> Option<Arc<AcpClient>> {
+        self.client
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     fn overlay_path(&self, name: &str) -> PathBuf {
@@ -283,12 +367,7 @@ impl AntigravityEngine {
     }
 
     async fn client(&self) -> Result<Arc<AcpClient>, EngineError> {
-        if let Some(client) = self
-            .client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
+        if let Some(client) = self.client_slot() {
             return Ok(client);
         }
         self.connect().await
@@ -296,22 +375,32 @@ impl AntigravityEngine {
 
     async fn connect(&self) -> Result<Arc<AcpClient>, EngineError> {
         let _guard = self.connect_lock.lock().await;
-        if let Some(client) = self
-            .client
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
+        if let Some(client) = self.client_slot() {
             return Ok(client);
         }
         let binary = self.binary()?;
+        let gemini_dir = if self.app_sync_enabled() {
+            let mirror = self.mirror_gemini_dir_path();
+            let config_home = self.config_home_path();
+            let mirror_clone = mirror.clone();
+            let config_clone = config_home.clone();
+            tokio::task::spawn_blocking(move || {
+                sync::ensure_mirror_ready(&mirror_clone, &config_clone)
+            })
+            .await
+            .map_err(|error| EngineError::upstream(error.to_string()))?
+            .map_err(EngineError::upstream)?;
+            Some(mirror)
+        } else {
+            None
+        };
         let weak = self.me.get().cloned();
         let sink: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |note| {
             if let Some(engine) = weak.as_ref().and_then(Weak::upgrade) {
                 engine.on_notification(&note);
             }
         });
-        let client = match AcpClient::spawn(binary, sink).await {
+        let client = match AcpClient::spawn(binary, gemini_dir, sink).await {
             Ok(client) => Arc::new(client),
             Err(message) => {
                 self.set_status(false, Some(message.clone()));
@@ -348,32 +437,27 @@ impl AntigravityEngine {
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
         loop {
-            if self
-                .client
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .is_none()
-                && self.connect().await.is_err()
-            {
+            if self.client_slot().is_none() && self.connect().await.is_err() {
+                if self.app_sync_enabled() {
+                    tokio::time::sleep(self.app_poll_interval()).await;
+                    self.sync_app_sessions().await;
+                    continue;
+                }
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let client = {
-                self.client
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-            };
+            let client = self.client_slot();
             let Some(client) = client else {
                 continue;
             };
-            let sleep = tokio::time::sleep(Duration::from_secs(2));
+            let sleep = tokio::time::sleep(self.app_poll_interval());
             tokio::pin!(sleep);
             let mut incoming = client.requests.lock().await;
             tokio::select! {
                 _ = &mut sleep => {
                     drop(incoming);
                     self.sync_session_list().await;
+                    self.sync_app_sessions().await;
                 }
                 maybe_request = incoming.recv() => {
                     drop(incoming);
@@ -417,11 +501,22 @@ impl AntigravityEngine {
         for id in finished_sessions {
             self.emit_session(&id);
         }
-        self.set_status(
-            false,
-            Some("Antigravity CLI exited; reconnecting".to_string()),
-        );
+        self.set_status(false, Some("Antigravity exited; reconnecting".to_string()));
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    fn app_poll_interval(&self) -> Duration {
+        if self.app_sync_enabled()
+            && self
+                .cache()
+                .sessions
+                .values()
+                .any(|entry| entry.meta.app_running)
+        {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        }
     }
 
     fn on_notification(&self, note: &Value) {
@@ -603,12 +698,7 @@ impl AntigravityEngine {
     }
 
     async fn sync_session_list(&self) {
-        let client = {
-            self.client
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone()
-        };
+        let client = self.client_slot();
         let Some(client) = client else {
             return;
         };
@@ -670,10 +760,360 @@ impl AntigravityEngine {
         }
     }
 
+    async fn sync_app_sessions(&self) {
+        if !self.app_sync_enabled() {
+            return;
+        }
+        let Some(app_home) = self.app_home() else {
+            return;
+        };
+        let config_home = self.config_home_path();
+        let list_home = app_home.clone();
+        let summaries = match tokio::task::spawn_blocking(move || {
+            app_store::list_app_sessions(&list_home, &config_home)
+        })
+        .await
+        {
+            Ok(summaries) => summaries,
+            Err(_) => return,
+        };
+        let now = now_ms();
+        let targets: Vec<String> = {
+            let cache = self.cache();
+            summaries
+                .iter()
+                .filter_map(|summary| {
+                    if cache
+                        .sessions
+                        .get(&summary.id)
+                        .map(|entry| entry.loaded)
+                        .unwrap_or(false)
+                        || cache.running.contains(&summary.id)
+                    {
+                        return None;
+                    }
+                    let known = cache.sessions.contains_key(&summary.id);
+                    let watched = cache.watched_app.contains(&summary.id);
+                    if summary.gui_running || watched || !known {
+                        Some(summary.id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let snapshots: HashMap<String, AppTranscriptSnapshot> = if targets.is_empty() {
+            HashMap::new()
+        } else {
+            let snap_home = app_home.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut out = HashMap::new();
+                for id in targets {
+                    if let Ok(snapshot) = app_store::read_app_transcript(&snap_home, &id) {
+                        out.insert(id, snapshot);
+                    }
+                }
+                out
+            })
+            .await
+            .unwrap_or_default()
+        };
+        let summaries: HashMap<String, AppSessionSummary> = summaries
+            .into_iter()
+            .map(|summary| (summary.id.clone(), summary))
+            .collect();
+        let mut changed: HashSet<String> = HashSet::new();
+        let mut appends: Vec<(String, Record)> = Vec::new();
+        {
+            let mut cache = self.cache();
+            for (id, summary) in &summaries {
+                let known = cache.sessions.contains_key(id);
+                let mut entry_changed = false;
+                {
+                    let session_running = cache.running.contains(id);
+                    let entry = cache.sessions.entry(id.clone()).or_insert_with(|| {
+                        let initial = if summary.updated_at > 0 {
+                            summary.updated_at
+                        } else {
+                            now
+                        };
+                        SessionEntry::new(id, summary.cwd.as_deref().unwrap_or(""), initial)
+                    });
+                    if !known {
+                        entry_changed = true;
+                    }
+                    if let Some(cwd) = &summary.cwd {
+                        if !cwd.is_empty() && entry.meta.cwd != *cwd {
+                            entry.meta.cwd = cwd.clone();
+                            entry_changed = true;
+                        }
+                    }
+                    if let Some(title) = &summary.title {
+                        if !title.is_empty() && entry.meta.title.as_deref() != Some(title.as_str())
+                        {
+                            entry.meta.title = Some(title.clone());
+                            entry_changed = true;
+                        }
+                    }
+                    if summary.updated_at > entry.meta.updated_at {
+                        entry.meta.updated_at = summary.updated_at;
+                        entry_changed = true;
+                    }
+                    if entry.meta.archived != summary.archived {
+                        entry.meta.archived = summary.archived;
+                        entry_changed = true;
+                    }
+                    if entry.meta.app_running != summary.gui_running {
+                        entry.meta.app_running = summary.gui_running;
+                        entry_changed = true;
+                    }
+                    if entry.loaded
+                        && !session_running
+                        && entry.meta.app_steps > 0
+                        && summary.step_count > entry.meta.app_steps
+                    {
+                        entry.loaded = false;
+                        entry.hydrated = false;
+                        entry_changed = true;
+                    }
+                    if entry.meta.app_steps != summary.step_count {
+                        entry.meta.app_steps = summary.step_count;
+                        entry_changed = true;
+                    }
+                }
+                if entry_changed {
+                    changed.insert(id.clone());
+                }
+            }
+            for (id, snapshot) in &snapshots {
+                if cache.running.contains(id)
+                    || cache
+                        .sessions
+                        .get(id)
+                        .map(|entry| entry.loaded)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let mut meta_changed = false;
+                if let Some(entry) = cache.sessions.get_mut(id) {
+                    let old_turns = entry.meta.turns;
+                    let old_model = entry.meta.model.clone();
+                    let old_effort = entry.meta.effort.clone();
+                    let old_running = entry.meta.app_running;
+                    entry.meta.turns = Some(snapshot.turns);
+                    if let Some(model) = &snapshot.model {
+                        entry.meta.model = Some(model.clone());
+                    }
+                    if let Some(effort) = &snapshot.effort {
+                        entry.meta.effort = Some(effort.clone());
+                    }
+                    if snapshot.in_flight_running {
+                        entry.meta.app_running = true;
+                    }
+                    if old_turns != entry.meta.turns
+                        || old_model != entry.meta.model
+                        || old_effort != entry.meta.effort
+                        || old_running != entry.meta.app_running
+                    {
+                        meta_changed = true;
+                    }
+                }
+                let seen = cache.gui_seen_seq.get(id).copied().unwrap_or(0);
+                let previous = cache.gui_seen_body.get(id).cloned().unwrap_or_default();
+                let revised = cache.gui_revised_at.get(id).copied().unwrap_or(0);
+                let plan = plan_publish(&previous, seen, revised, now, &snapshot.records, false);
+                cache.gui_seen_seq.insert(id.clone(), plan.seen);
+                cache.gui_seen_body.insert(id.clone(), plan.bodies);
+                if plan.revised_at != revised {
+                    cache.gui_revised_at.insert(id.clone(), plan.revised_at);
+                }
+                if !plan.emit.is_empty() {
+                    meta_changed = true;
+                    if let Some(entry) = cache.sessions.get_mut(id) {
+                        entry.meta.updated_at = now;
+                    }
+                    for record in plan.emit {
+                        appends.push((id.clone(), record));
+                    }
+                }
+                if meta_changed {
+                    changed.insert(id.clone());
+                }
+            }
+        }
+        for (id, record) in appends {
+            self.emit(EngineEvent::RecordAppended {
+                session: SessionKey::new(EngineId::Antigravity, &id),
+                record,
+            });
+        }
+        for id in changed {
+            self.emit_session(&id);
+        }
+    }
+
+    fn absorb_app_snapshot_meta(
+        &self,
+        session_id: &str,
+        snapshot: &AppTranscriptSnapshot,
+        now: i64,
+    ) -> bool {
+        let mut cache = self.cache();
+        let Some(entry) = cache.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if entry.meta.turns != Some(snapshot.turns) {
+            entry.meta.turns = Some(snapshot.turns);
+            changed = true;
+        }
+        if let Some(model) = &snapshot.model {
+            if entry.meta.model.as_deref() != Some(model.as_str()) {
+                entry.meta.model = Some(model.clone());
+                changed = true;
+            }
+        }
+        if let Some(effort) = &snapshot.effort {
+            if entry.meta.effort.as_deref() != Some(effort.as_str()) {
+                entry.meta.effort = Some(effort.clone());
+                changed = true;
+            }
+        }
+        if snapshot.in_flight_running && !entry.meta.app_running {
+            entry.meta.app_running = true;
+            changed = true;
+        }
+        if changed {
+            entry.meta.updated_at = now;
+        }
+        changed
+    }
+
+    async fn read_app_snapshot(
+        &self,
+        cid: &str,
+    ) -> Result<Option<AppTranscriptSnapshot>, EngineError> {
+        if !self.app_sync_enabled() {
+            return Ok(None);
+        }
+        let Some(app_home) = self.app_home() else {
+            return Ok(None);
+        };
+        let cid = cid.to_string();
+        tokio::task::spawn_blocking(move || {
+            let db_path = app_home.join("conversations").join(format!("{cid}.db"));
+            let transcript = app_home
+                .join("brain")
+                .join(&cid)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if !db_path.is_file() && !transcript.is_file() {
+                return Ok(None);
+            }
+            app_store::read_app_transcript(&app_home, &cid).map(Some)
+        })
+        .await
+        .map_err(|error| EngineError::upstream(error.to_string()))?
+        .map_err(EngineError::upstream)
+    }
+
+    async fn app_snapshot_if_unloaded(
+        &self,
+        session: &SessionKey,
+    ) -> Result<Option<AppTranscriptSnapshot>, EngineError> {
+        if !self.app_sync_enabled() {
+            return Ok(None);
+        }
+        let id = session.raw().to_string();
+        {
+            let cache = self.cache();
+            if let Some(entry) = cache.sessions.get(&id) {
+                if entry.loaded || cache.running.contains(&id) {
+                    return Ok(None);
+                }
+            }
+        }
+        self.cache().watched_app.insert(id.clone());
+        self.read_app_snapshot(&id).await
+    }
+
+    async fn write_back_session(&self, session_id: &str) {
+        if !self.app_sync_enabled() {
+            return;
+        }
+        let Some(app_home) = self.app_home() else {
+            return;
+        };
+        let config_home = self.config_home_path();
+        let mirror_home = self.home();
+        let (cwd, title, archived) = {
+            let cache = self.cache();
+            let Some(entry) = cache.sessions.get(session_id) else {
+                return;
+            };
+            let title = cache
+                .titles
+                .get(session_id)
+                .cloned()
+                .or_else(|| entry.meta.title.clone())
+                .or_else(|| entry.projector.title().map(str::to_string));
+            let archived = cache.archived.contains(session_id) || entry.meta.archived;
+            (entry.meta.cwd.clone(), title, archived)
+        };
+        let cid = session_id.to_string();
+        let outcome = tokio::task::spawn_blocking(move || {
+            sync::sync_mirror_to_app(
+                &mirror_home,
+                &app_home,
+                &config_home,
+                &cid,
+                &cwd,
+                title.as_deref(),
+                archived,
+            )
+        })
+        .await;
+        match outcome {
+            Ok(Ok(outcome)) => {
+                if outcome.existed_in_app {
+                    tracing::info!(
+                        target: "agi_engine_antigravity",
+                        session = session_id,
+                        steps = outcome.steps,
+                        "updated existing Antigravity App conversation"
+                    );
+                    self.emit(EngineEvent::Notice {
+                        level: "info".to_string(),
+                        message: "Updated an existing Antigravity App conversation; restart the Antigravity App if its window shows stale content.".to_string(),
+                    });
+                }
+            }
+            Ok(Err(message)) => {
+                tracing::debug!(
+                    target: "agi_engine_antigravity",
+                    "App write-back skipped for {session_id}: {message}"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "agi_engine_antigravity",
+                    "App write-back task failed for {session_id}: {error}"
+                );
+            }
+        }
+    }
+
     async fn stored(&self, session: &SessionKey) -> Result<SessionMeta, EngineError> {
         if !self.cache().sessions.contains_key(session.raw()) {
-            let _ = self.client().await;
-            self.sync_session_list().await;
+            if self.app_sync_enabled() {
+                self.sync_app_sessions().await;
+            }
+            if !self.cache().sessions.contains_key(session.raw()) {
+                let _ = self.client().await;
+                self.sync_session_list().await;
+            }
         }
         let cache = self.cache();
         cache
@@ -816,8 +1256,80 @@ impl AntigravityEngine {
         attachments: &[PromptAttachment],
         operation_id: Option<String>,
     ) -> Result<(), EngineError> {
+        self.stored(session).await?;
+        let cid = session.raw().to_string();
+        if self.app_sync_enabled() {
+            if let Some(app_home) = self.app_home() {
+                if let Some(snapshot) = self.read_app_snapshot(&cid).await? {
+                    self.absorb_app_snapshot_meta(&cid, &snapshot, now_ms());
+                }
+                let app_db = app_home.join("conversations").join(format!("{cid}.db"));
+                if app_db.is_file() {
+                    let mirror_home = self.home();
+                    let app_home_task = app_home.clone();
+                    let mirror_task = mirror_home.clone();
+                    let cid_task = cid.clone();
+                    let synced = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                        if sync::is_gui_session_running(&app_home_task, &cid_task) {
+                            return Err(sync::GUI_RUNNING_MESSAGE.to_string());
+                        }
+                        let app_db = app_home_task
+                            .join("conversations")
+                            .join(format!("{cid_task}.db"));
+                        let mirror_db = mirror_task
+                            .join("conversations")
+                            .join(format!("{cid_task}.db"));
+                        let app_steps = sync::conversation_step_count(&app_db)?;
+                        let mirror_steps = if mirror_db.is_file() {
+                            sync::conversation_step_count(&mirror_db).unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        if !mirror_db.is_file() || mirror_steps < app_steps {
+                            sync::sync_app_to_mirror(&app_home_task, &mirror_task, &cid_task)?;
+                            Ok(true)
+                        } else {
+                            Ok(false)
+                        }
+                    })
+                    .await
+                    .map_err(|error| EngineError::upstream(error.to_string()))?
+                    .map_err(EngineError::upstream)?;
+                    if synced {
+                        let mut cache = self.cache();
+                        if let Some(entry) = cache.sessions.get_mut(&cid) {
+                            entry.loaded = false;
+                            entry.hydrated = false;
+                            entry.projector = Projector::new();
+                        }
+                        cache.seen_seq.remove(&cid);
+                        cache.seen_body.remove(&cid);
+                        cache.revised_at.remove(&cid);
+                        cache.gui_seen_seq.remove(&cid);
+                        cache.gui_seen_body.remove(&cid);
+                        cache.gui_revised_at.remove(&cid);
+                    }
+                }
+            }
+        }
+        let (prior_model, prior_effort) = {
+            let cache = self.cache();
+            cache
+                .sessions
+                .get(&cid)
+                .map(|entry| (entry.meta.model.clone(), entry.meta.effort.clone()))
+                .unwrap_or((None, None))
+        };
         let meta = self.stored(session).await?;
         self.ensure_loaded(session).await?;
+        if self.app_sync_enabled() {
+            if let Some(model) = prior_model {
+                if !model.is_empty() {
+                    self.set_model_with_effort(session, &model, prior_effort.as_deref())
+                        .await?;
+                }
+            }
+        }
         let client = self.client().await?;
         let mut prompt = Vec::new();
         if !text.is_empty() {
@@ -979,6 +1491,7 @@ impl AntigravityEngine {
                 self.publish_live(&done.session_id);
             }
         }
+        self.write_back_session(&done.session_id).await;
     }
 
     async fn on_request(&self, request: AgentRequest) {
@@ -1190,11 +1703,11 @@ fn session_of(cache: &Cache, session_id: &str) -> Option<Session> {
         title,
         model: entry.meta.model.clone(),
         updated_at: entry.meta.updated_at,
-        running: cache.running.contains(session_id),
+        running: cache.running.contains(session_id) || entry.meta.app_running,
         parent: entry.meta.parent.clone(),
         origin: entry.meta.origin.clone(),
         source: None,
-        turns: entry.projector.turns(),
+        turns: entry.meta.turns.unwrap_or_else(|| entry.projector.turns()),
         context,
     })
 }
@@ -1783,6 +2296,86 @@ fn is_write_tool(tool_name: &str) -> bool {
         || lower.contains("create")
 }
 
+fn activity_lines(
+    session_id: &str,
+    records: &[Record],
+    thoughts: &[Thought],
+) -> Vec<ActivityEntry> {
+    let mut lines = Vec::new();
+    for Thought {
+        seq,
+        time,
+        turn,
+        text,
+    } in thoughts
+    {
+        lines.push(ActivityEntry {
+            id: format!("antigravity:{}:thought:{}", session_id, seq),
+            seq: *seq,
+            at: *time,
+            kind: ActivityKind::Thinking,
+            title: "Thinking".to_string(),
+            text: text.chars().take(160).collect(),
+            turn: Some(*turn),
+        });
+    }
+    for record in records {
+        if record.kind != RecordKind::ToolCall {
+            continue;
+        }
+        let name = record
+            .tool
+            .as_ref()
+            .map(|tool| tool.name.clone())
+            .unwrap_or_else(|| "tool".to_string());
+        lines.push(ActivityEntry {
+            id: format!("antigravity:{}:tool:{}", session_id, record.seq),
+            seq: record.seq,
+            at: record.time,
+            kind: ActivityKind::Tool,
+            title: name,
+            text: record.text.clone().unwrap_or_default(),
+            turn: record.turn,
+        });
+    }
+    lines
+}
+
+fn deliverables_from_records(records: &[Record]) -> Vec<DeliveredFile> {
+    let mut files: Vec<DeliveredFile> = Vec::new();
+    for record in records {
+        if record.kind != RecordKind::ToolCall {
+            continue;
+        }
+        let Some(tool) = &record.tool else { continue };
+        if !is_write_tool(&tool.name) {
+            continue;
+        }
+        let Some(arguments) = &tool.arguments else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(arguments) else {
+            continue;
+        };
+        let Some(path) = deliverable_path(&value) else {
+            continue;
+        };
+        if files.iter().any(|file| file.path == path) {
+            continue;
+        }
+        let name = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        files.push(DeliveredFile {
+            path: path.to_string(),
+            name,
+            description: Some(tool.name.clone()),
+        });
+    }
+    files
+}
+
 fn deliverable_path(value: &Value) -> Option<&str> {
     [
         "path",
@@ -1831,11 +2424,19 @@ impl Engine for AntigravityEngine {
     async fn sessions(&self) -> Result<Vec<Session>, EngineError> {
         let _ = self.client().await;
         self.sync_session_list().await;
+        self.sync_app_sessions().await;
         let cache = self.cache();
         let mut sessions: Vec<Session> = cache
             .sessions
             .keys()
             .filter(|id| !cache.archived.contains(*id))
+            .filter(|id| {
+                !cache
+                    .sessions
+                    .get(*id)
+                    .map(|entry| entry.meta.archived)
+                    .unwrap_or(false)
+            })
             .filter_map(|id| session_of(&cache, id))
             .collect();
         sessions.sort_by_key(|session| session.updated_at);
@@ -1845,11 +2446,19 @@ impl Engine for AntigravityEngine {
     async fn archived_sessions(&self) -> Result<Vec<Session>, EngineError> {
         let _ = self.client().await;
         self.sync_session_list().await;
+        self.sync_app_sessions().await;
         let cache = self.cache();
         let mut sessions: Vec<Session> = cache
             .sessions
             .keys()
-            .filter(|id| cache.archived.contains(*id))
+            .filter(|id| {
+                cache.archived.contains(*id)
+                    || cache
+                        .sessions
+                        .get(*id)
+                        .map(|entry| entry.meta.archived)
+                        .unwrap_or(false)
+            })
             .filter_map(|id| session_of(&cache, id))
             .collect();
         sessions.sort_by_key(|session| session.updated_at);
@@ -1863,6 +2472,18 @@ impl Engine for AntigravityEngine {
         before: Option<i64>,
     ) -> Result<Vec<Record>, EngineError> {
         self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            let mut records = snapshot.records;
+            if let Some(before) = before {
+                records.retain(|record| record.seq < before);
+            }
+            let limit = limit.max(1);
+            if records.len() > limit {
+                records = records.split_off(records.len() - limit);
+            }
+            return Ok(records);
+        }
         self.ensure_loaded(session).await?;
         let mut records = {
             let cache = self.cache();
@@ -2318,6 +2939,24 @@ impl Engine for AntigravityEngine {
         limit: usize,
     ) -> Result<Vec<ActivityEntry>, EngineError> {
         let _ = self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            let thoughts: Vec<Thought> = snapshot
+                .thoughts
+                .into_iter()
+                .map(|thought| Thought {
+                    seq: thought.seq,
+                    time: thought.time,
+                    turn: thought.turn,
+                    text: thought.text,
+                })
+                .collect();
+            let mut lines = activity_lines(session.raw(), &snapshot.records, &thoughts);
+            if lines.len() > limit {
+                lines = lines.split_off(lines.len() - limit);
+            }
+            return Ok(lines);
+        }
         self.ensure_loaded(session).await?;
         let projected = {
             let cache = self.cache();
@@ -2327,43 +2966,7 @@ impl Engine for AntigravityEngine {
                 .map(|entry| entry.projector.snapshot())
                 .unwrap_or_default()
         };
-        let mut lines = Vec::new();
-        for thought in &projected.thoughts {
-            let Thought {
-                seq,
-                time,
-                turn,
-                text,
-            } = thought;
-            lines.push(ActivityEntry {
-                id: format!("antigravity:{}:thought:{}", session.raw(), seq),
-                seq: *seq,
-                at: *time,
-                kind: ActivityKind::Thinking,
-                title: "Thinking".to_string(),
-                text: text.chars().take(160).collect(),
-                turn: Some(*turn),
-            });
-        }
-        for record in &projected.records {
-            if record.kind != RecordKind::ToolCall {
-                continue;
-            }
-            let name = record
-                .tool
-                .as_ref()
-                .map(|tool| tool.name.clone())
-                .unwrap_or_else(|| "tool".to_string());
-            lines.push(ActivityEntry {
-                id: format!("antigravity:{}:tool:{}", session.raw(), record.seq),
-                seq: record.seq,
-                at: record.time,
-                kind: ActivityKind::Tool,
-                title: name,
-                text: record.text.clone().unwrap_or_default(),
-                turn: record.turn,
-            });
-        }
+        let mut lines = activity_lines(session.raw(), &projected.records, &projected.thoughts);
         if lines.len() > limit {
             lines = lines.split_off(lines.len() - limit);
         }
@@ -2372,6 +2975,24 @@ impl Engine for AntigravityEngine {
 
     async fn stats(&self, session: &SessionKey) -> Result<SessionStats, EngineError> {
         let _ = self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            let steps = snapshot
+                .records
+                .iter()
+                .filter(|record| record.kind == RecordKind::ToolCall)
+                .count() as u32;
+            return Ok(SessionStats {
+                turns: snapshot.turns,
+                steps,
+                llm_ms: 0,
+                tool_ms: 0,
+                input_tokens: snapshot
+                    .input_tokens
+                    .saturating_add(snapshot.cache_read_tokens),
+                output_tokens: snapshot.output_tokens,
+            });
+        }
         self.ensure_loaded(session).await?;
         let (turns, steps, usage) = {
             let cache = self.cache();
@@ -2400,6 +3021,94 @@ impl Engine for AntigravityEngine {
 
     async fn usage(&self, session: &SessionKey) -> Result<SessionUsage, EngineError> {
         let meta = self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            let (permission, title, model, effort) = {
+                let cache = self.cache();
+                let entry = cache.sessions.get(session.raw());
+                let permission = cache
+                    .permission
+                    .get(session.raw())
+                    .cloned()
+                    .or_else(|| entry.and_then(|entry| entry.meta.mode.clone()))
+                    .unwrap_or_else(|| "default".to_string());
+                let title = cache
+                    .titles
+                    .get(session.raw())
+                    .cloned()
+                    .or_else(|| entry.and_then(|entry| entry.meta.title.clone()));
+                let model = entry
+                    .and_then(|entry| entry.meta.model.clone())
+                    .or_else(|| snapshot.model.clone())
+                    .or_else(|| cache.catalog.current_model.clone());
+                let effort = entry
+                    .and_then(|entry| entry.meta.effort.clone())
+                    .or_else(|| snapshot.effort.clone());
+                (permission, title, model, effort)
+            };
+            let input = snapshot.input_tokens;
+            let cache_read = snapshot.cache_read_tokens;
+            let output = snapshot.output_tokens;
+            let thought = snapshot.thought_tokens;
+            let has_tokens = input != 0
+                || cache_read != 0
+                || output != 0
+                || thought != 0
+                || snapshot.total_tokens != 0;
+            let token_usage = if has_tokens {
+                Some(TokenUsage {
+                    uncached_input_tokens: input,
+                    output_tokens: output,
+                    cache_read_tokens: cache_read,
+                    cache_write_tokens: 0,
+                    billed_input_tokens: input.saturating_add(cache_read),
+                })
+            } else {
+                None
+            };
+            let billed = input.saturating_add(cache_read);
+            let cache_hit = if billed > 0 {
+                let ratio = cache_read as f64 / billed as f64;
+                Some(CacheHit {
+                    ratio: Some(ratio),
+                    display_percent: (ratio < 1.0).then(|| format!("{:.1}%", ratio * 100.0)),
+                })
+            } else {
+                None
+            };
+            let model = model.map(|model| {
+                let provider = provider_for(&model).to_string();
+                ModelPair {
+                    last_used: Some(ModelSelection {
+                        provider,
+                        model,
+                        reasoning_effort: effort.clone(),
+                    }),
+                    next: None,
+                }
+            });
+            let steps = snapshot
+                .records
+                .iter()
+                .filter(|record| record.kind == RecordKind::ToolCall)
+                .count() as u64;
+            return Ok(SessionUsage {
+                token_usage,
+                cache_hit,
+                context: None,
+                throughput: Some(Throughput {
+                    turns: snapshot.turns as u64,
+                    steps,
+                    llm_ms: 0,
+                    tool_ms: 0,
+                    ttft_ms: None,
+                    decode_tokens_per_second: None,
+                }),
+                model,
+                permission_preset: Some(permission),
+                title,
+            });
+        }
         self.ensure_loaded(session).await?;
         let cache = self.cache();
         let entry = cache
@@ -2493,6 +3202,10 @@ impl Engine for AntigravityEngine {
 
     async fn turn_usage(&self, session: &SessionKey) -> Result<HashMap<u32, u64>, EngineError> {
         let _ = self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            return Ok(snapshot.turn_usage);
+        }
         self.ensure_loaded(session).await?;
         let cache = self.cache();
         Ok(cache
@@ -2504,6 +3217,9 @@ impl Engine for AntigravityEngine {
 
     async fn goal_plan(&self, session: &SessionKey) -> Result<GoalPlan, EngineError> {
         let _ = self.stored(session).await?;
+        if self.app_snapshot_if_unloaded(session).await?.is_some() {
+            return Ok(GoalPlan::default());
+        }
         self.ensure_loaded(session).await?;
         let steps = {
             let cache = self.cache();
@@ -2529,6 +3245,10 @@ impl Engine for AntigravityEngine {
 
     async fn deliverables(&self, session: &SessionKey) -> Result<Vec<DeliveredFile>, EngineError> {
         let _ = self.stored(session).await?;
+        if let Some(snapshot) = self.app_snapshot_if_unloaded(session).await? {
+            self.absorb_app_snapshot_meta(session.raw(), &snapshot, now_ms());
+            return Ok(deliverables_from_records(&snapshot.records));
+        }
         self.ensure_loaded(session).await?;
         let records = {
             let cache = self.cache();
@@ -2538,42 +3258,18 @@ impl Engine for AntigravityEngine {
                 .map(|entry| entry.projector.snapshot().records)
                 .unwrap_or_default()
         };
-        let mut files: Vec<DeliveredFile> = Vec::new();
-        for record in records {
-            if record.kind != RecordKind::ToolCall {
-                continue;
-            }
-            let Some(tool) = record.tool else { continue };
-            if !is_write_tool(&tool.name) {
-                continue;
-            }
-            let Some(arguments) = tool.arguments else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&arguments) else {
-                continue;
-            };
-            let Some(path) = deliverable_path(&value) else {
-                continue;
-            };
-            if files.iter().any(|file| file.path == path) {
-                continue;
-            }
-            let name = Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            files.push(DeliveredFile {
-                path: path.to_string(),
-                name,
-                description: Some(tool.name),
-            });
-        }
-        Ok(files)
+        Ok(deliverables_from_records(&records))
     }
 
     async fn usage_history(&self) -> Result<Vec<UsageDay>, EngineError> {
-        Ok(store::usage_history(&self.home()))
+        let mut homes = Vec::new();
+        if self.app_sync_enabled() {
+            if let Some(app_home) = self.app_home() {
+                homes.push(app_home);
+            }
+        }
+        homes.push(self.home());
+        Ok(store::usage_history_multi(&homes))
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>, EngineError> {
@@ -2746,6 +3442,20 @@ impl Engine for AntigravityEngine {
             &self.overlay_path("antigravity-titles.json"),
             &serde_json::to_value(map).unwrap_or(Value::Null),
         );
+        if self.app_sync_enabled() {
+            if let Some(app_home) = self.app_home() {
+                let path = app_home
+                    .join("annotations")
+                    .join(format!("{}.pbtxt", session.raw()));
+                let title = title.to_string();
+                tokio::task::spawn_blocking(move || {
+                    app_store::write_annotation_pbtxt(&path, Some(&title), None)
+                })
+                .await
+                .map_err(|error| EngineError::upstream(error.to_string()))?
+                .map_err(EngineError::upstream)?;
+            }
+        }
         self.emit_session(session.raw());
         Ok(())
     }
@@ -2758,19 +3468,43 @@ impl Engine for AntigravityEngine {
         {
             let mut cache = self.cache();
             cache.archived.insert(session.raw().to_string());
+            if let Some(entry) = cache.sessions.get_mut(session.raw()) {
+                entry.meta.archived = true;
+            }
         }
         let ids: Vec<_> = self.cache().archived.iter().cloned().collect();
         store::write_json(
             &self.overlay_path("antigravity-archived.json"),
             &serde_json::to_value(ids).unwrap_or(Value::Null),
         );
+        if self.app_sync_enabled() {
+            if let Some(app_home) = self.app_home() {
+                let path = app_home
+                    .join("annotations")
+                    .join(format!("{}.pbtxt", session.raw()));
+                tokio::task::spawn_blocking(move || {
+                    app_store::write_annotation_pbtxt(&path, None, Some(true))
+                })
+                .await
+                .map_err(|error| EngineError::upstream(error.to_string()))?
+                .map_err(EngineError::upstream)?;
+            }
+        }
         self.emit(EngineEvent::SessionRemoved(session.clone()));
         Ok(())
     }
 
     async fn workspaces(&self) -> Result<Vec<Workspace>, EngineError> {
         let sessions = self.sessions().await?;
-        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+        let mut groups: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+        if self.app_sync_enabled() || self.config.config_home.is_some() {
+            let registry = app_store::load_project_registry(&self.config_home_path());
+            for project in registry.projects() {
+                groups
+                    .entry(project.path)
+                    .or_insert_with(|| (Some(project.name), Vec::new()));
+            }
+        }
         for session in sessions {
             let Some(cwd) = session.cwd.clone() else {
                 continue;
@@ -2778,14 +3512,20 @@ impl Engine for AntigravityEngine {
             if cwd.is_empty() {
                 continue;
             }
-            groups.entry(cwd).or_default().push(session.key.to_string());
+            groups
+                .entry(cwd)
+                .or_insert_with(|| (None, Vec::new()))
+                .1
+                .push(session.key.to_string());
         }
         let mut workspaces: Vec<_> = groups
             .into_iter()
-            .map(|(path, session_ids)| {
-                let name = Path::new(&path)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
+            .map(|(path, (project_name, session_ids))| {
+                let name = project_name.or_else(|| {
+                    Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                });
                 Workspace {
                     id: format!("antigravity:{path}"),
                     path,
@@ -2846,6 +3586,7 @@ impl Engine for AntigravityEngine {
         }
         self.absorb_config_result(&new_id, &result);
         self.emit_session(&new_id);
+        self.write_back_session(&new_id).await;
         Ok(SessionKey::new(EngineId::Antigravity, new_id))
     }
 
@@ -2898,6 +3639,7 @@ impl AntigravityEngine {
             }
         }
         self.emit_session(id);
+        self.write_back_session(id).await;
         Ok(SessionKey::new(EngineId::Antigravity, id))
     }
 }
@@ -2922,6 +3664,8 @@ def log(obj):
     with lock:
         with open(LOG, "a") as fh:
             fh.write(json.dumps(obj) + "\n")
+
+log({"argv": args})
 
 def send(obj):
     with lock:
@@ -3307,6 +4051,7 @@ for line in sys.stdin:
         let engine = AntigravityEngine::new(AntigravityConfig {
             binary: Some(script_path),
             home: Some(cli_home),
+            ..Default::default()
         });
         let caps = engine.capabilities();
         assert!(caps.attachments && caps.fork && caps.archive && caps.models && caps.permissions);
@@ -3766,6 +4511,7 @@ for line in sys.stdin:
         let engine = AntigravityEngine::new(AntigravityConfig {
             binary: Some(script_path),
             home: Some(cli_home),
+            ..Default::default()
         });
         let mut rx = engine.subscribe();
         let mut events: Vec<EngineEvent> = Vec::new();
@@ -3802,7 +4548,7 @@ for line in sys.stdin:
         assert!(events.iter().any(|event| matches!(
             event,
             EngineEvent::StatusChanged { connected: false, detail }
-                if detail.as_deref() == Some("Antigravity CLI exited; reconnecting")
+                if detail.as_deref() == Some("Antigravity exited; reconnecting")
         )));
         assert!(!engine.cache().sessions.get(&sid).unwrap().loaded);
 
@@ -3832,5 +4578,349 @@ for line in sys.stdin:
                 .unwrap_or(false)
         }));
         assert!(engine.cache().connected);
+    }
+
+    fn write_app_fixture(app_home: &Path, config_home: &Path, cid: &str, workdir: &Path) {
+        use rusqlite::Connection;
+        fs::create_dir_all(app_home.join("conversations")).unwrap();
+        fs::create_dir_all(app_home.join("annotations")).unwrap();
+        fs::create_dir_all(
+            app_home
+                .join("brain")
+                .join(cid)
+                .join(".system_generated/logs"),
+        )
+        .unwrap();
+        fs::create_dir_all(config_home.join("projects")).unwrap();
+        fs::write(
+            config_home.join("projects/p1.json"),
+            serde_json::json!({
+                "id": "proj-gui",
+                "name": "GUI Project",
+                "projectResources": {
+                    "resources": [{
+                        "gitFolder": {
+                            "folderUri": format!("file://{}", workdir.display())
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            app_home.join("annotations").join(format!("{cid}.pbtxt")),
+            "last_user_view_time:{seconds: 42}\ntitle: \"GUI Session\"\n",
+        )
+        .unwrap();
+        let summary_conn = Connection::open(app_home.join("conversation_summaries.db")).unwrap();
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER,
+                    last_modified_time INTEGER, workspace_uris TEXT, status TEXT,
+                    project_id TEXT, not_fully_idle INTEGER, app_data_dir TEXT,
+                    nesting_depth INTEGER, parent_conversation_id TEXT, killed INTEGER
+                );",
+            )
+            .unwrap();
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Row Title', 'preview', 2, 1700000000000, ?2, 'CASCADE_RUN_STATUS_IDLE', 'proj-gui', 0, 'antigravity', 0, '', 0)",
+                rusqlite::params![
+                    cid,
+                    serde_json::to_string(&vec![format!("file://{}", workdir.display())]).unwrap()
+                ],
+            )
+            .unwrap();
+        let db =
+            Connection::open(app_home.join("conversations").join(format!("{cid}.db"))).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE battle_mode_infos (id INTEGER PRIMARY KEY);
+             CREATE TABLE executor_metadata (id INTEGER PRIMARY KEY);
+             CREATE TABLE gen_metadata (id INTEGER PRIMARY KEY);
+             CREATE TABLE parent_references (id INTEGER PRIMARY KEY);
+             CREATE TABLE trajectory_meta (source INTEGER);
+             CREATE TABLE trajectory_metadata_blob (blob BLOB);
+             CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_format INTEGER);
+             INSERT INTO trajectory_meta (source) VALUES (1);
+             INSERT INTO trajectory_metadata_blob (blob) VALUES (X'');
+             INSERT INTO steps VALUES (1, 1, 3, 0);
+             INSERT INTO steps VALUES (2, 2, 3, 0);",
+        )
+        .unwrap();
+        let body = "\
+{\"type\":\"USER_INPUT\",\"created_at\":\"2026-10-27T09:00:00Z\",\"content\":\"<USER_REQUEST>Hello GUI</USER_REQUEST>\"}\n\
+{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-27T09:00:01Z\",\"step_index\":1,\"model\":\"gemini-4-neon-high\",\"thinking\":\"thinking hard\",\"content\":\"GUI answer\",\"input_tokens\":100,\"cache_read_tokens\":20,\"output_tokens\":30,\"tool_calls\":[{\"name\":\"write_file\",\"args\":{\"path\":\"notes/out.txt\"}}]}\n\
+{\"type\":\"GENERIC\",\"created_at\":\"2026-10-27T09:00:02Z\",\"step_index\":2,\"content\":\"wrote\"}\n";
+        fs::write(
+            app_home
+                .join("brain")
+                .join(cid)
+                .join(".system_generated/logs/transcript.jsonl"),
+            body,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_gui_sessions_observe_read_only_and_stream_live_progress() {
+        let _guard = DATA_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let _homes = Homes::set("MIZAR_DATA_DIR", &data);
+        let app_home = temp.path().join("antigravity");
+        let config_home = temp.path().join("config");
+        let workdir = temp.path().join("project");
+        fs::create_dir_all(&workdir).unwrap();
+        let cid = "gui-1";
+        write_app_fixture(&app_home, &config_home, cid, &workdir);
+        let mirror_root = temp.path().join("mirror");
+        let engine = AntigravityEngine::new(AntigravityConfig {
+            binary: Some(temp.path().join("missing-agy")),
+            app_home: Some(app_home.clone()),
+            config_home: Some(config_home.clone()),
+            mirror_gemini_dir: Some(mirror_root),
+            ..Default::default()
+        });
+        let key = SessionKey::new(EngineId::Antigravity, cid);
+        let sessions = engine.sessions().await.unwrap();
+        let session = sessions
+            .iter()
+            .find(|session| session.key == key)
+            .expect("GUI session listed without ACP");
+        assert_eq!(session.title.as_deref(), Some("GUI Session"));
+        assert_eq!(
+            session.cwd.as_deref(),
+            Some(workdir.to_string_lossy().as_ref())
+        );
+        assert_eq!(session.source, None);
+        assert_eq!(session.turns, 1);
+
+        let records = engine.records(&key, 100, None).await.unwrap();
+        assert!(records.iter().any(|record| {
+            record.kind == RecordKind::AssistantMessage
+                && record.text.as_deref() == Some("GUI answer")
+        }));
+        assert_eq!(engine.stats(&key).await.unwrap().input_tokens, 120);
+        assert_eq!(engine.turn_usage(&key).await.unwrap().get(&1), Some(&150));
+        assert!(engine
+            .deliverables(&key)
+            .await
+            .unwrap()
+            .iter()
+            .any(|file| file.path == "notes/out.txt"));
+        let workspaces = engine.workspaces().await.unwrap();
+        assert!(workspaces
+            .iter()
+            .any(|workspace| workspace.path == workdir.to_string_lossy()
+                && workspace.name.as_deref() == Some("GUI Project")));
+
+        let mut rx = engine.subscribe();
+        let mut events = Vec::new();
+        let transcript = app_home
+            .join("brain")
+            .join(cid)
+            .join(".system_generated/logs/transcript.jsonl");
+        let mut text = fs::read_to_string(&transcript).unwrap();
+        text.push_str("{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-27T09:00:03Z\",\"step_index\":3,\"content\":\"Live answer\",\"input_tokens\":5,\"output_tokens\":1}\n");
+        fs::write(&transcript, text).unwrap();
+        wait_for_event(&mut rx, &mut events, |event| {
+            matches!(
+                event,
+                EngineEvent::RecordAppended { session, record }
+                    if session == &key
+                        && record.kind == RecordKind::AssistantMessage
+                        && record.text.as_deref() == Some("Live answer")
+            )
+        })
+        .await;
+
+        engine.rename(&key, "Phone Title").await.unwrap();
+        let annotation = app_store::parse_annotation_pbtxt(
+            &app_home.join("annotations").join(format!("{cid}.pbtxt")),
+        );
+        assert_eq!(annotation.title.as_deref(), Some("Phone Title"));
+        let raw =
+            fs::read_to_string(app_home.join("annotations").join(format!("{cid}.pbtxt"))).unwrap();
+        assert!(raw.contains("last_user_view_time"));
+
+        // Mark the GUI session as actively running: the phone prompt is refused.
+        let db =
+            rusqlite::Connection::open(app_home.join("conversations").join(format!("{cid}.db")))
+                .unwrap();
+        db.execute(
+            "INSERT INTO steps (idx, step_type, status, step_format) VALUES (9, 1, 2, 0)",
+            [],
+        )
+        .unwrap();
+        let error = engine.prompt(&key, "hello").await.unwrap_err().to_string();
+        assert!(error.contains("Antigravity desktop is currently running a turn"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_app_sessions_skips_loaded_and_running_gui_appends() {
+        let _guard = DATA_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let _homes = Homes::set("MIZAR_DATA_DIR", &data);
+        let app_home = temp.path().join("antigravity");
+        let config_home = temp.path().join("config");
+        let workdir = temp.path().join("project");
+        fs::create_dir_all(&workdir).unwrap();
+        let cid = "gui-owned";
+        write_app_fixture(&app_home, &config_home, cid, &workdir);
+        let engine = AntigravityEngine::new(AntigravityConfig {
+            binary: Some(temp.path().join("missing-agy")),
+            app_home: Some(app_home.clone()),
+            config_home: Some(config_home.clone()),
+            mirror_gemini_dir: Some(temp.path().join("mirror")),
+            ..Default::default()
+        });
+        let key = SessionKey::new(EngineId::Antigravity, cid);
+        engine.sessions().await.unwrap();
+        let mut rx = engine.subscribe();
+        let mut events = Vec::new();
+        let transcript = app_home
+            .join("brain")
+            .join(cid)
+            .join(".system_generated/logs/transcript.jsonl");
+
+        {
+            let mut cache = engine.cache();
+            cache.sessions.get_mut(cid).unwrap().loaded = true;
+        }
+        let mut text = fs::read_to_string(&transcript).unwrap();
+        text.push_str("{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-27T09:00:04Z\",\"step_index\":4,\"content\":\"Loaded duplicate\",\"input_tokens\":1,\"output_tokens\":1}\n");
+        fs::write(&transcript, text.clone()).unwrap();
+        engine.sync_app_sessions().await;
+        drain_events(&mut rx, &mut events);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EngineEvent::RecordAppended { session, record }
+                if session == &key && record.text.as_deref() == Some("Loaded duplicate")
+        )));
+
+        {
+            let mut cache = engine.cache();
+            cache.sessions.get_mut(cid).unwrap().loaded = false;
+            cache.running.insert(cid.to_string());
+        }
+        text.push_str("{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-10-27T09:00:05Z\",\"step_index\":5,\"content\":\"Running duplicate\",\"input_tokens\":1,\"output_tokens\":1}\n");
+        fs::write(&transcript, text).unwrap();
+        engine.sync_app_sessions().await;
+        events.clear();
+        drain_events(&mut rx, &mut events);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EngineEvent::RecordAppended { session, record }
+                if session == &key && record.text.as_deref() == Some("Running duplicate")
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_app_sessions_invalidates_loaded_idle_session_when_app_steps_grow() {
+        let _guard = DATA_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let _homes = Homes::set("MIZAR_DATA_DIR", &data);
+        let app_home = temp.path().join("antigravity");
+        let config_home = temp.path().join("config");
+        let workdir = temp.path().join("project");
+        fs::create_dir_all(&workdir).unwrap();
+        let cid = "gui-grow";
+        write_app_fixture(&app_home, &config_home, cid, &workdir);
+        let engine = AntigravityEngine::new(AntigravityConfig {
+            binary: Some(temp.path().join("missing-agy")),
+            app_home: Some(app_home.clone()),
+            config_home: Some(config_home.clone()),
+            mirror_gemini_dir: Some(temp.path().join("mirror")),
+            ..Default::default()
+        });
+        engine.sessions().await.unwrap();
+        {
+            let mut cache = engine.cache();
+            let entry = cache.sessions.get_mut(cid).unwrap();
+            entry.loaded = true;
+            entry.hydrated = true;
+            assert_eq!(entry.meta.app_steps, 2);
+        }
+        let summary_conn =
+            rusqlite::Connection::open(app_home.join("conversation_summaries.db")).unwrap();
+        summary_conn
+            .execute(
+                "UPDATE conversation_summaries SET step_count = 5 WHERE conversation_id = ?1",
+                [cid],
+            )
+            .unwrap();
+        drop(summary_conn);
+        engine.sync_app_sessions().await;
+        let cache = engine.cache();
+        let entry = cache.sessions.get(cid).unwrap();
+        assert!(!entry.loaded);
+        assert!(!entry.hydrated);
+        assert_eq!(entry.meta.app_steps, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_takeover_uses_isolated_mirror_and_preserves_model_effort() {
+        let _guard = DATA_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let _homes = Homes::set("MIZAR_DATA_DIR", &data);
+        let app_home = temp.path().join("antigravity");
+        let config_home = temp.path().join("config");
+        let workdir = temp.path().join("project");
+        fs::create_dir_all(&workdir).unwrap();
+        let cid = "gui-takeover";
+        write_app_fixture(&app_home, &config_home, cid, &workdir);
+        let mirror_root = temp.path().join("mirror");
+        let log_path = temp.path().join("mock.log");
+        let script_path = write_mock_cli(temp.path(), &log_path);
+        let engine = AntigravityEngine::new(AntigravityConfig {
+            binary: Some(script_path),
+            app_home: Some(app_home.clone()),
+            config_home: Some(config_home.clone()),
+            mirror_gemini_dir: Some(mirror_root.clone()),
+            ..Default::default()
+        });
+        let key = SessionKey::new(EngineId::Antigravity, cid);
+        let mut rx = engine.subscribe();
+        let mut events = Vec::new();
+        engine.prompt(&key, "take over please").await.unwrap();
+        wait_for_event(&mut rx, &mut events, |event| {
+            matches!(event, EngineEvent::Notice { .. })
+        })
+        .await;
+        let calls = log_lines(&log_path);
+        assert!(calls.iter().any(|line| {
+            line.get("argv")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter().any(|arg| arg == "--gemini-dir")
+                        && args.iter().any(|arg| arg == "--app-data-dir")
+                        && args.iter().any(|arg| arg == "antigravity-cli")
+                        && args.iter().any(|arg| {
+                            arg.as_str()
+                                .map(|text| text.ends_with("mirror"))
+                                .unwrap_or(false)
+                        })
+                })
+                .unwrap_or(false)
+        }));
+        assert!(calls.iter().any(|line| {
+            line.pointer("/recv/method") == Some(&json!("session/set_config_option"))
+                && line.pointer("/recv/params/configId") == Some(&json!("thought_level"))
+                && line.pointer("/recv/params/value") == Some(&json!("high"))
+        }));
+        assert!(mirror_root
+            .join("antigravity-cli/conversations")
+            .join(format!("{cid}.db"))
+            .is_file());
+        assert!(app_home
+            .join("conversations")
+            .join(format!("{cid}.db"))
+            .is_file());
     }
 }

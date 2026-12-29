@@ -1036,8 +1036,9 @@ fn discover_local(already: &[EngineId]) -> (Vec<Arc<dyn Engine>>, HashMap<Engine
         }
     }
 
-    // Antigravity CLI is the local ACP host (`agy acp --stdio`). Its sessions
-    // are discovered through the process once it starts.
+    // Antigravity is the local ACP host (`agy acp --stdio`) plus the desktop
+    // App's read-only storage. Attach when either the CLI or App storage is
+    // present so GUI sessions can be observed before the CLI connects.
     if !already.contains(&EngineId::Antigravity) {
         if antigravity_installed() {
             hosted.push(AntigravityEngine::new(AntigravityConfig::default()));
@@ -1100,9 +1101,12 @@ fn grok_installed() -> bool {
     agi_engine_grok::find_binary().is_some()
 }
 
-/// Whether the Antigravity CLI is installed where this process can start it.
+/// Whether Antigravity is installed as a CLI or has desktop App storage.
 fn antigravity_installed() -> bool {
     agi_engine_antigravity::find_binary().is_some()
+        || agi_platform::antigravity_app_home()
+            .join("conversation_summaries.db")
+            .is_file()
 }
 
 /// Whether the DSH host exists: the app, its CLI, or its home directory.

@@ -4,6 +4,7 @@
 //! those files: titles, archived ids and permission presets live in overlays
 //! beside the rest of the app's data.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,18 +47,45 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 /// Fold every Antigravity transcript's planner responses into usage days.
+#[allow(dead_code)]
 pub fn usage_history(cli_home: &Path) -> Vec<UsageDay> {
+    usage_history_multi(&[cli_home.to_path_buf()])
+}
+
+/// Fold usage from several homes, deduplicating conversation directories by
+/// name so a mirrored conversation is never counted twice.
+pub fn usage_history_multi(homes: &[PathBuf]) -> Vec<UsageDay> {
+    let mut transcripts: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    for home in homes {
+        let brain = home.join("brain");
+        let Ok(entries) = fs::read_dir(&brain) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let transcript = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if !transcript.is_file() {
+                continue;
+            }
+            let modified = fs::metadata(&transcript)
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            match transcripts.get(&name) {
+                Some((existing, _)) if *existing >= modified => {}
+                _ => {
+                    transcripts.insert(name, (modified, transcript));
+                }
+            }
+        }
+    }
     let mut days = UsageDays::new();
-    let brain = cli_home.join("brain");
-    let Ok(entries) = fs::read_dir(&brain) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let transcript = entry
-            .path()
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+    for (_, (_, transcript)) in transcripts {
         let Ok(text) = fs::read_to_string(&transcript) else {
             continue;
         };
