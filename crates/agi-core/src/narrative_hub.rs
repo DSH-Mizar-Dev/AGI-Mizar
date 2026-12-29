@@ -220,9 +220,10 @@ impl NarrativeHub {
             });
             let view = merged(session, slot);
             let provenance = slot.provenance.clone();
+            let base_revision = slot.base_revision;
             drop(slots);
             self.save(session, &view);
-            self.broadcast(events, provenance);
+            self.broadcast(events, base_revision, provenance);
             (focus, settle)
         };
         if let Some(focus) = job.0 {
@@ -295,10 +296,11 @@ impl NarrativeHub {
             }
             let view = merged(session, slot);
             let provenance = slot.provenance.clone();
-            (events, view, provenance)
+            let base_revision = slot.base_revision;
+            (events, view, provenance, base_revision)
         };
         self.save(session, &prepared.1);
-        self.broadcast(prepared.0, prepared.2);
+        self.broadcast(prepared.0, prepared.3, prepared.2);
     }
 
     /// Repair a restored or live snapshot. Returns whether anything changed.
@@ -432,9 +434,10 @@ impl NarrativeHub {
         let events = edit(&mut slot.machine);
         let view = merged(session, slot);
         let provenance = slot.provenance.clone();
+        let base_revision = slot.base_revision;
         drop(slots);
         self.save(session, &view);
-        self.broadcast(events, provenance);
+        self.broadcast(events, base_revision, provenance);
     }
 
     fn ensure_slot<'a>(
@@ -528,9 +531,10 @@ impl NarrativeHub {
         let events = slot.machine.apply_focus(segment_id, focus);
         let view = merged(session, slot);
         let provenance = slot.provenance.clone();
+        let base_revision = slot.base_revision;
         drop(slots);
         self.save(session, &view);
-        self.broadcast(events, provenance);
+        self.broadcast(events, base_revision, provenance);
     }
 
     fn finish_turn(
@@ -552,9 +556,10 @@ impl NarrativeHub {
             .on_turn_settled(verdict, Some(summary), pending);
         let view = merged(session, slot);
         let provenance = slot.provenance.clone();
+        let base_revision = slot.base_revision;
         drop(slots);
         self.save(session, &view);
-        self.broadcast(events, provenance);
+        self.broadcast(events, base_revision, provenance);
     }
 
     async fn narrator(&self) -> Arc<dyn Narrator> {
@@ -578,8 +583,24 @@ impl NarrativeHub {
         }
     }
 
-    fn broadcast(&self, events: Vec<NarrativeEvent>, provenance: Option<DelegationProvenance>) {
+    fn broadcast(
+        &self,
+        events: Vec<NarrativeEvent>,
+        base_revision: u64,
+        provenance: Option<DelegationProvenance>,
+    ) {
         for event in events {
+            // `merged` reports `base_revision + live.revision` as the snapshot
+            // revision; a live update must use the same scale or a client that
+            // already holds the snapshot treats every new update as stale and
+            // the final answer never lands.
+            let event = match event {
+                NarrativeEvent::Update(mut update) => {
+                    update.revision = update.revision.saturating_add(base_revision);
+                    NarrativeEvent::Update(update)
+                }
+                other => other,
+            };
             let _ = self.events.send(decorate(event, provenance.clone()));
         }
     }
@@ -1140,6 +1161,79 @@ mod tests {
             }
         }
         panic!("did not observe {phase:?} for {session}");
+    }
+
+    #[test]
+    fn live_update_revisions_share_the_snapshot_base_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NarrativeStore::new());
+        store.bind(dir.path().join("narratives"));
+        let hub = NarrativeHub::new(Arc::clone(&store));
+        let session = SessionKey::new(EngineId::Dsh, "revision-base");
+        let mut saved = corrupted_snapshot("old");
+        saved.session_id = session.to_string();
+        saved.revision = 41;
+        hub.store.save_snapshot(&session, &saved).unwrap();
+        let mut events = hub.subscribe();
+
+        hub.on_record(
+            &session,
+            &plain(1, 1_000, RecordKind::UserMessage, Some("继续")),
+            None,
+        );
+        let event = events.try_recv().expect("a live update was broadcast");
+        let NarrativeEvent::Update(update) = event else {
+            panic!("expected an update, got {event:?}");
+        };
+        assert_eq!(
+            update.revision, 42,
+            "live updates include the snapshot base revision"
+        );
+        assert_eq!(hub.snapshot(&session).revision, 42);
+    }
+
+    #[tokio::test]
+    async fn resolved_approval_settles_done_with_a_final_answer() {
+        use agi_layout::{Narrator, RuleNarrator};
+        let mut machine = NarrativeMachine::new("approval", NarrativeLocale::Zh);
+        machine.on_record(&plain(1, 1_000, RecordKind::TurnStart, None));
+        machine.on_record(&plain(2, 1_010, RecordKind::UserMessage, Some("run it")));
+        let mut call = plain(3, 1_020, RecordKind::ToolCall, None);
+        call.tool = Some(ToolInfo {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            arguments: Some(r#"{"command":"rm -rf /tmp/x"}"#.into()),
+            output: None,
+        });
+        machine.on_record(&call);
+        machine.on_interaction_requested(InteractionKind::Approval, Some("Run it?"));
+        machine.on_interaction_resolved();
+        let mut result = plain(4, 1_030, RecordKind::ToolResult, None);
+        result.tool = Some(ToolInfo {
+            call_id: "c1".into(),
+            name: String::new(),
+            arguments: None,
+            output: Some("allowed-once".into()),
+        });
+        machine.on_record(&result);
+        machine.on_record(&plain(
+            5,
+            1_040,
+            RecordKind::AssistantMessage,
+            Some("Done."),
+        ));
+        let input = machine.settle_input(None);
+        let settled = RuleNarrator.settle_turn(&input).await.unwrap();
+        assert_eq!(settled.verdict, agi_layout::State::Done);
+        assert!(!input.phase_line.contains("等待你"));
+        machine.on_turn_settled(settled.verdict, Some(&settled.summary), false);
+        let snapshot = machine.snapshot();
+        let answer = snapshot.active_answer.expect("the answer is kept");
+        assert!(answer.final_, "a settled turn must finalize its answer");
+        assert_eq!(
+            snapshot.segments.last().unwrap().phase,
+            NarrativePhase::Completed
+        );
     }
 
     #[tokio::test]

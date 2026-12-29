@@ -255,6 +255,16 @@ impl NarrativeMachine {
             return Vec::new();
         }
         self.segments[idx].phase = NarrativePhase::Running;
+        // Clear the waiting line as soon as the answer resolves: the settle
+        // prompt reads this focus, and a stale “Waiting for your …” line makes
+        // the rule narrator judge the finished turn as NeedsUser even though
+        // the tool completed normally.
+        self.segments[idx].focus = self.segments[idx]
+            .items
+            .last()
+            .map(|item| item.present_text.clone())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| understanding(self.locale));
         self.sync_thinking(self.now);
         self.emit(idx)
     }
@@ -2928,9 +2938,41 @@ pub fn heal_narrative_state(
 ) -> bool {
     let mut changed =
         close_zombie_segments(segments, session_running, has_pending_interaction, records);
+    changed |= finalize_settled_answer(segments, active_answer);
     changed |= backfill_anchors(segments, records);
     changed |= heal_truncated_answer(segments, active_answer, session_running, records);
     changed
+}
+
+/// A settled turn's visible answer must not stay marked non-final. Reconcile can
+/// close a segment whose finalize task has not run yet; leaving `final: false`
+/// keeps the phone showing a streaming answer and a running composer forever.
+fn finalize_settled_answer(
+    segments: &[TurnNarrativeSegment],
+    active_answer: &mut Option<NarrativeActiveAnswer>,
+) -> bool {
+    let Some(answer) = active_answer.as_mut() else {
+        return false;
+    };
+    if answer.final_ || answer.text.trim().is_empty() {
+        return false;
+    }
+    let settled = segments.iter().any(|segment| {
+        segment.segment_id == answer.segment_id
+            && (segment.ended_at.is_some()
+                || matches!(
+                    segment.phase,
+                    NarrativePhase::Completed
+                        | NarrativePhase::Interrupted
+                        | NarrativePhase::Stalled
+                ))
+    });
+    if settled {
+        answer.final_ = true;
+        true
+    } else {
+        false
+    }
 }
 
 fn close_zombie_segments(
