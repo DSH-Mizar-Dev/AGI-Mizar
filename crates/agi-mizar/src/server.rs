@@ -2435,6 +2435,12 @@ impl MizarServer {
                         // how this drifted without anyone noticing.
                         let mut records_out: Vec<Value> =
                             records.iter().filter_map(record_to_envelope).collect();
+                        // The phone's turn cards and Files page read deliverables
+                        // from `turn/end.mizarDeliverables`, but the shared Record
+                        // model carries no raw event extras and the synthesized
+                        // turn/end had dropped the plugin's key. Recover the
+                        // present calls from the same page and put them back.
+                        attach_turn_deliverables(&mut records_out, &records);
                         // What each turn cost, hung on its own `turn/end` -- the
                         // one place the phone reads it, and the one place it was
                         // always empty. An engine that cannot say answers with an
@@ -6450,6 +6456,26 @@ fn developer_relay_pins(developer: Option<&str>, requested: &str) -> bool {
 /// a cursor delta cannot drift from the complete method's field semantics.
 /// `content_revision` is only set by the catalog: the legacy method keeps its
 /// exact wire shape.
+/// The wire id of a session's parent.
+///
+/// Engines report a parent in their own namespace (`s-e2e-main`), while the
+/// row itself goes out under the canonical `engine:id` key (`dsh:s-e2e-main`).
+/// Phones match a child against the open conversation by exact id, so sending
+/// the raw parent hid a delegated child's subagents chip. Normalizing here also
+/// keeps iOS and Android on one contract: already-canonical values are left
+/// untouched, so a future engine can report a cross-engine parent verbatim.
+fn canonical_parent_id(engine: EngineId, parent: &str) -> String {
+    let (prefix, rest) = match parent.split_once(':') {
+        Some((prefix, rest)) => (prefix, rest),
+        None => return format!("{}:{parent}", engine.as_str()),
+    };
+    if !rest.is_empty() && EngineId::parse(prefix).is_some() {
+        parent.to_string()
+    } else {
+        format!("{}:{parent}", engine.as_str())
+    }
+}
+
 fn session_row(
     session: &Session,
     activity: &[crate::activity::Row],
@@ -6467,7 +6493,10 @@ fn session_row(
         blank: session.title.is_none() && session.turns == 0,
         agent_available: true,
         cwd: session.cwd.clone(),
-        parent_session_id: session.parent.clone(),
+        parent_session_id: session
+            .parent
+            .as_deref()
+            .map(|parent| canonical_parent_id(session.key.engine, parent)),
         origin: session.origin.clone(),
         engine: session.key.engine.as_str().to_string(),
         source: session.source.clone(),
@@ -8297,6 +8326,86 @@ impl agi_core::PairingSource for MizarServer {
     }
 }
 
+/// Attach `present` tool calls to their own turn's `turn/end` as
+/// `mizarDeliverables`, the shape both phones already parse.
+///
+/// Mirrors the DSH Link plugin's `deliverables.ts`: `present` arguments are a
+/// JSON string with a `files` array of `{path, description?}`; paths stay as
+/// written (relative to cwd), duplicates keep their latest description, and at
+/// most eight survive the cut. A turn with no present call stays untouched.
+fn attach_turn_deliverables(records: &mut [Value], page: &[Record]) {
+    let mut by_turn: std::collections::HashMap<u32, Vec<(String, Option<String>)>> =
+        std::collections::HashMap::new();
+    for record in page {
+        if record.kind != RecordKind::ToolCall {
+            continue;
+        }
+        let Some(tool) = record.tool.as_ref() else {
+            continue;
+        };
+        if !tool.name.contains("present") {
+            continue;
+        }
+        let Some(arguments) = tool.arguments.as_deref() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(arguments) else {
+            continue;
+        };
+        let Some(files) = parsed.get("files").and_then(Value::as_array) else {
+            continue;
+        };
+        let turn = record.turn.unwrap_or(0);
+        let entries = by_turn.entry(turn).or_default();
+        for entry in files {
+            let Some(path) = entry.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let description = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(existing) = entries.iter_mut().find(|(known, _)| known == path) {
+                existing.1 = description;
+            } else if entries.len() < 8 {
+                entries.push((path.to_string(), description));
+            }
+        }
+    }
+    if by_turn.is_empty() {
+        return;
+    }
+    for envelope in records {
+        let Some(event) = envelope.get_mut("event") else {
+            continue;
+        };
+        if event.get("type").and_then(Value::as_str) != Some("turn/end") {
+            continue;
+        }
+        let Some(data) = event.get_mut("data") else {
+            continue;
+        };
+        let Some(turn) = data.get("turn").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(entries) = by_turn.get(&(turn as u32)) else {
+            continue;
+        };
+        let files: Vec<Value> = entries
+            .iter()
+            .map(|(path, description)| {
+                let mut file = serde_json::Map::new();
+                file.insert("path".into(), json!(path));
+                if let Some(description) = description {
+                    file.insert("description".into(), json!(description));
+                }
+                Value::Object(file)
+            })
+            .collect();
+        data["mizarDeliverables"] = Value::Array(files);
+    }
+}
+
 /// Attach each turn's cost to its own `turn/end` event, inside the envelope.
 ///
 /// The phone reads the conversation footer from `event.data.mizarTokenUsage`, so
@@ -8359,6 +8468,35 @@ fn resolved_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_rows_canonicalize_raw_parent_ids() {
+        let mut child = Session::bare(SessionKey::new(EngineId::Dsh, "s-child"), 1);
+        child.parent = Some("s-parent".into());
+        child.origin = Some("subagent".into());
+        let row = session_row(&child, &[], None, None);
+        assert_eq!(row.session_id, "dsh:s-child");
+        assert_eq!(row.parent_session_id.as_deref(), Some("dsh:s-parent"));
+
+        child.parent = Some("dsh:s-parent".into());
+        let already = session_row(&child, &[], None, None);
+        assert_eq!(already.parent_session_id.as_deref(), Some("dsh:s-parent"));
+
+        child.parent = Some("claude:s-parent".into());
+        let cross_engine = session_row(&child, &[], None, None);
+        assert_eq!(
+            cross_engine.parent_session_id.as_deref(),
+            Some("claude:s-parent")
+        );
+
+        let top = session_row(
+            &Session::bare(SessionKey::new(EngineId::Dsh, "s-top"), 2),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(top.parent_session_id, None);
+    }
 
     #[test]
     fn an_unconfigured_dsh_does_not_gate_an_unscoped_catalog() {
@@ -8707,6 +8845,57 @@ mod tests {
         assert!(records[0].get("data").is_none());
         // A turn the engine cannot account for keeps no key at all.
         assert!(records[1]["event"]["data"].get("mizarTokenUsage").is_none());
+    }
+
+    #[test]
+    fn present_calls_return_to_their_own_turn_end() {
+        let mut call = sample_record(10, RecordKind::ToolCall, "");
+        call.turn = Some(2);
+        call.tool = Some(agi_protocol::ToolInfo {
+            call_id: "c1".into(),
+            name: "present".into(),
+            arguments: Some(
+                json!({
+                    "files": [
+                        { "path": "README.md", "description": "first" },
+                        { "path": "docs/report.pdf" }
+                    ]
+                })
+                .to_string(),
+            ),
+            output: None,
+        });
+        let mut second = call.clone();
+        second.seq = 11;
+        second.tool = Some(agi_protocol::ToolInfo {
+            call_id: "c2".into(),
+            name: "present".into(),
+            arguments: Some(
+                json!({
+                    "files": [ { "path": "README.md", "description": "latest" } ]
+                })
+                .to_string(),
+            ),
+            output: None,
+        });
+        let page = vec![call, second];
+        let mut records = vec![
+            record_to_envelope(&sample_record(12, RecordKind::TurnEnd, "completed")).unwrap(),
+            record_to_envelope(&sample_record(13, RecordKind::TurnEnd, "completed")).unwrap(),
+        ];
+        records[0]["event"]["data"]["turn"] = json!(2);
+        records[1]["event"]["data"]["turn"] = json!(3);
+        attach_turn_deliverables(&mut records, &page);
+        assert_eq!(
+            records[0]["event"]["data"]["mizarDeliverables"],
+            json!([
+                { "path": "README.md", "description": "latest" },
+                { "path": "docs/report.pdf" }
+            ])
+        );
+        assert!(records[1]["event"]["data"]
+            .get("mizarDeliverables")
+            .is_none());
     }
 
     #[test]
