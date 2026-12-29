@@ -4691,10 +4691,8 @@ for line in sys.stdin:
             .find(|session| session.key == key)
             .expect("GUI session listed without ACP");
         assert_eq!(session.title.as_deref(), Some("GUI Session"));
-        assert_eq!(
-            session.cwd.as_deref(),
-            Some(workdir.to_string_lossy().as_ref())
-        );
+        let expected_cwd = workdir.to_string_lossy().replace('\\', "/");
+        assert_eq!(session.cwd.as_deref(), Some(expected_cwd.as_str()));
         assert_eq!(session.source, None);
         assert_eq!(session.turns, 1);
 
@@ -4714,7 +4712,7 @@ for line in sys.stdin:
         let workspaces = engine.workspaces().await.unwrap();
         assert!(workspaces
             .iter()
-            .any(|workspace| workspace.path == workdir.to_string_lossy()
+            .any(|workspace| workspace.path == expected_cwd
                 && workspace.name.as_deref() == Some("GUI Project")));
 
         let mut rx = engine.subscribe();
