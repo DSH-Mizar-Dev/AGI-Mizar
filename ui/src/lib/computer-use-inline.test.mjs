@@ -158,6 +158,45 @@ test('formats a duration in seconds and whole minutes', () => {
   assert.equal(formatDuration(123_000), '2分03秒')
 })
 
+test('shows a user message whose DSH event carried no turn number', () => {
+  // DSH `user/message` is a UserMessage and has no `data.turn`. The surrounding
+  // turn/start and turn/end still number the turn, including when the model
+  // never replied.
+  const blocks = groupTurns([
+    record({ seq: 0, turn: 1, kind: 'turn_start', time: NOW }),
+    record({
+      seq: 1,
+      turn: null,
+      kind: 'user_message',
+      time: NOW + 10,
+      text: 'Reply with exactly: linux-031-ok. Do workspace',
+    }),
+    record({ seq: 2, turn: 1, kind: 'turn_end', time: NOW + 20 }),
+  ])
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].user?.text, 'Reply with exactly: linux-031-ok. Do workspace')
+  assert.equal(blocks[0].startedAtMs, NOW)
+  assert.equal(blocks[0].endedAtMs, NOW + 20)
+  assert.equal(blocks[0].assistantText.length, 0)
+})
+
+test('attaches a turn-less prompt that arrived before its turn_start in the page', () => {
+  const blocks = groupTurns([
+    record({
+      seq: 1,
+      turn: null,
+      kind: 'user_message',
+      time: NOW,
+      text: 'hello',
+    }),
+    record({ seq: 2, turn: 3, kind: 'turn_start', time: NOW + 10 }),
+    record({ seq: 3, turn: 3, kind: 'turn_end', time: NOW + 20 }),
+  ])
+  assert.equal(blocks.length, 1)
+  assert.equal(blocks[0].turn, 3)
+  assert.equal(blocks[0].user?.text, 'hello')
+})
+
 test('groups records into turns, sorted by turn, ignoring notices', () => {
   const blocks = groupTurns([
     record({ seq: 4, turn: 2, kind: 'user_message', time: NOW + 400, text: 'second' }),

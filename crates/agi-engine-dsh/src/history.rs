@@ -73,7 +73,7 @@ enum Slot {
 
 /// One session's samples, while its pages arrive.
 ///
-/// `session/page` is a *page*: a long session is several reads, and a step's
+/// A history read is a *page*: a long session is several reads, and a step's
 /// samples can be split across two of them. Keeping the slots here rather than
 /// inside one call means the replacement rule still holds across the seam, and
 /// keeps only the samples — never the records, which carry whole streamed
@@ -182,7 +182,7 @@ pub fn fold_raw(days: &mut UsageDays, records: &[Value], session_model: Option<&
 
 /// The provider's usage for one record, and the slot it fills.
 ///
-/// A page answers `{type: "event", event: {seq, time, type, data}}`; the same
+/// A history page answers `{type: "event", event: {seq, time, type, data}}`; the same
 /// unwrapping the projection uses is applied first, so a bare record works too.
 fn usage_of(record: &Value, model: &str) -> Option<(Slot, Sample)> {
     let event = projection::event_of(record)?;
@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_page_wraps_each_record_in_an_event() {
-        // `session/page` answers `{type: "event", event: {seq, time, type, data}}`,
+        // A history page answers `{type: "event", event: {seq, time, type, data}}`,
         // and a build that forwarded the record itself is read the same way.
         let wrapped = json!({
             "type": "event",

@@ -225,20 +225,54 @@ export function cardKey(session: string, turn: number): string {
 }
 
 /**
+ * The turn a record belongs to.
+ *
+ * DSH `user/message` events do not carry `data.turn`, so a prompt can arrive
+ * with `turn: null` even though `turn/start` and `turn/end` around it are
+ * numbered. Notices without a turn stay ungrouped.
+ */
+function turnOf(
+  row: TurnRecord,
+  openTurn: number | null,
+  nextTurn: number | null,
+): number | null {
+  if (row.turn !== null) return row.turn
+  if (row.kind !== 'user_message' && row.kind !== 'assistant_message') return null
+  return openTurn ?? nextTurn
+}
+
+/**
  * Group the flat record list into turns.
  *
  * Records without a turn number (notices) are ignored: the card is about one
- * turn, and a notice has none. Assistant text is kept in order; the caller
+ * turn, and a notice has none. A user or assistant message whose turn is
+ * missing is attached to the open turn, or to the next numbered turn when the
+ * page started mid-conversation. Assistant text is kept in order; the caller
  * decides how to place it around the card.
  */
 export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
+  const ordered = [...rows].sort((left, right) => left.seq - right.seq)
+  const nextNumbered: Array<number | null> = Array.from({ length: ordered.length }, () => null)
+  let upcoming: number | null = null
+  for (let index = ordered.length - 1; index >= 0; index -= 1) {
+    const turn = ordered[index]?.turn ?? null
+    if (turn !== null) upcoming = turn
+    nextNumbered[index] = upcoming
+  }
+
   const byTurn = new Map<number, TurnBlock>()
-  for (const row of rows) {
-    if (row.turn === null) continue
-    let block = byTurn.get(row.turn)
+  let openTurn: number | null = null
+  for (let index = 0; index < ordered.length; index += 1) {
+    const row = ordered[index]
+    if (row === undefined) continue
+    if (row.kind === 'turn_start' && row.turn !== null) openTurn = row.turn
+    const turn = turnOf(row, openTurn, nextNumbered[index] ?? null)
+    if (row.kind === 'turn_end') openTurn = null
+    if (turn === null) continue
+    let block = byTurn.get(turn)
     if (block === undefined) {
       block = {
-        turn: row.turn,
+        turn,
         records: [],
         user: null,
         assistantText: [],
@@ -250,7 +284,7 @@ export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
         durationMs: null,
         running: false,
       }
-      byTurn.set(row.turn, block)
+      byTurn.set(turn, block)
     }
     block.records.push(row)
     switch (row.kind) {
@@ -263,7 +297,7 @@ export function groupTurns(rows: TurnRecord[]): TurnBlock[] {
       case 'tool_call':
         if (row.tool !== null && isComputerUseTool(row.tool.name)) {
           block.tools.push({
-            turn: row.turn,
+            turn,
             name: computerUseToolName(row.tool.name),
             summary: toolSummary(row.tool.name, row.tool.arguments),
             atMs: row.time,

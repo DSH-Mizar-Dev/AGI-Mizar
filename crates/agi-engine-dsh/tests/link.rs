@@ -51,11 +51,16 @@ impl Harness {
     }
 
     async fn hello(&self) {
+        self.hello_with(&["session/list", "session/follow", "session/page"])
+            .await;
+    }
+
+    async fn hello_with(&self, endpoints: &[&str]) {
         self.send(json!({
             "v": 1, "type": "hello", "token": "tok",
             "plugin": { "name": "dsh-mizar", "version": "0.9.0", "linkVersion": 1 },
             "dsh": { "platform": "darwin", "home": "/tmp", "node": "v22" },
-            "endpoints": ["session/list", "session/follow", "session/page"],
+            "endpoints": endpoints,
             "services": ["workspaceRegistry"]
         }))
         .await;
@@ -1709,5 +1714,207 @@ async fn background_tasks_fold_one_raw_page() {
     assert_eq!(tasks[1].exit_code, Some(0));
     assert_eq!(tasks[2].status, agi_engine::BackgroundTaskStatus::Killed);
     assert_eq!(tasks[2].label, "orphan");
+    h.handle.abort();
+}
+
+async fn answer_follow(h: &mut Harness, cursor: i64) {
+    let follow = h.next_invoke("session/follow").await;
+    let follow_id = follow["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "stream.item", "id": follow_id,
+        "value": { "type": "baseline", "cursor": cursor }
+    }))
+    .await;
+    h.send(json!({ "v": 1, "type": "stream.end", "id": follow_id, "reason": "done" }))
+        .await;
+}
+
+fn history_page(records: Value) -> Value {
+    json!({ "records": records, "cursor": 42, "hasMore": false })
+}
+
+fn failed_turn_without_assistant() -> Value {
+    json!([
+        { "type": "event", "event": {
+            "type": "turn/start", "seq": 1, "time": 10, "data": { "turn": 1 }
+        }},
+        { "type": "event", "event": {
+            "type": "user/message", "seq": 2, "time": 11,
+            "data": {
+                "id": "message-1",
+                "role": "user",
+                "source": { "kind": "user" },
+                "content": [{ "type": "text", "text": "Reply with exactly: linux-latest-ok" }]
+            }
+        }},
+        { "type": "event", "event": {
+            "type": "turn/end", "seq": 3, "time": 12,
+            "data": { "turn": 1, "reason": { "kind": "error" } }
+        }}
+    ])
+}
+
+#[tokio::test]
+async fn reads_history_from_session_events_on_a_new_dsh() {
+    let mut h = start();
+    h.hello_with(&["session/list", "session/follow", "session/events"])
+        .await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s-new", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let key = SessionKey::new(EngineId::Dsh, "s-new");
+    let reading = tokio::spawn(async move { engine.records(&key, 50, None).await });
+
+    answer_follow(&mut h, 42).await;
+    let page = h.next_invoke("session/events").await;
+    assert_eq!(page["args"]["request"]["throughSeq"], 42);
+    assert_eq!(page["args"]["request"]["maxMessages"], 50);
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": history_page(failed_turn_without_assistant())
+    }))
+    .await;
+
+    let records = reading.await.unwrap().unwrap();
+    let user = records
+        .iter()
+        .find(|record| record.kind == RecordKind::UserMessage)
+        .expect("the prompt");
+    assert_eq!(
+        user.text.as_deref(),
+        Some("Reply with exactly: linux-latest-ok")
+    );
+    assert_eq!(user.turn, Some(1));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn prefers_session_events_when_an_old_dsh_exports_both() {
+    let mut h = start();
+    h.hello_with(&[
+        "session/list",
+        "session/follow",
+        "session/page",
+        "session/events",
+    ])
+    .await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s-old", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let key = SessionKey::new(EngineId::Dsh, "s-old");
+    let reading = tokio::spawn(async move { engine.records(&key, 50, None).await });
+
+    answer_follow(&mut h, 7).await;
+    let page = h.next_invoke("session/events").await;
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": history_page(failed_turn_without_assistant())
+    }))
+    .await;
+
+    let records = reading.await.unwrap().unwrap();
+    assert!(records
+        .iter()
+        .any(|record| record.kind == RecordKind::UserMessage
+            && record.text.as_deref() == Some("Reply with exactly: linux-latest-ok")
+            && record.turn == Some(1)));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn falls_back_to_session_page_when_events_is_unavailable() {
+    let mut h = start();
+    h.hello_with(&["session/list", "session/follow"]).await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s-fallback", "updatedAt": 1i64, "running": false }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let key = SessionKey::new(EngineId::Dsh, "s-fallback");
+    let reading = tokio::spawn(async move { engine.records(&key, 50, None).await });
+
+    answer_follow(&mut h, 9).await;
+    let missing = h.next_invoke("session/events").await;
+    let missing_id = missing["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": missing_id, "ok": false,
+        "code": "gateway/invocation-unavailable",
+        "message": "typert gateway: session/events: no active Remote method exports this endpoint"
+    }))
+    .await;
+    let page = h.next_invoke("session/page").await;
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": history_page(json!([
+            { "type": "user/message", "seq": 1, "time": 10,
+              "data": { "turn": 1, "content": [{ "type": "text", "text": "older" }] } }
+        ]))
+    }))
+    .await;
+
+    let records = reading.await.unwrap().unwrap();
+    assert_eq!(records[0].text.as_deref(), Some("older"));
+    h.handle.abort();
+}
+
+#[tokio::test]
+async fn usage_history_reads_session_events_on_a_new_dsh() {
+    let mut h = start();
+    h.hello_with(&["session/list", "session/follow", "session/events"])
+        .await;
+    assert_eq!(h.next().await["type"], "welcome");
+    h.answer_session_list(json!([
+        { "sessionId": "s1", "updatedAt": 1_700_000_000_000i64, "running": false, "model": "deepseek-v4" }
+    ]))
+    .await;
+
+    let engine = Arc::clone(&h.engine);
+    let folding = tokio::spawn(async move { engine.usage_history().await });
+    h.answer_next_list(json!([
+        { "sessionId": "s1", "updatedAt": 1_700_000_000_000i64, "running": false, "model": "deepseek-v4" }
+    ]))
+    .await;
+    answer_follow(&mut h, 42).await;
+    let page = h.next_invoke("session/events").await;
+    let page_id = page["id"].as_str().unwrap().to_string();
+    h.send(json!({
+        "v": 1, "type": "result", "id": page_id, "ok": true,
+        "value": history_page(json!([
+            { "type": "event", "event": {
+                "type": "user/message", "seq": 1, "time": 1_700_000_000_000i64,
+                "data": {
+                    "id": "message-1", "role": "user", "source": { "kind": "user" },
+                    "content": [{ "type": "text", "text": "hello" }]
+                }
+            }},
+            { "type": "event", "event": {
+                "type": "assistant/message", "seq": 2, "time": 1_700_000_001_000i64,
+                "data": { "turn": 1, "step": 1,
+                          "message": { "content": [{ "type": "text", "text": "hi" }],
+                                       "source": { "kind": "model", "model": "deepseek-flash" } },
+                          "usage": { "inputTokens": 20, "outputTokens": 2 } }
+            }}
+        ]))
+    }))
+    .await;
+
+    let days = folding.await.unwrap().unwrap();
+    assert_eq!(days.len(), 1);
+    assert_eq!(days[0].messages, 2);
+    assert_eq!(days[0].input_tokens, 20);
+    assert_eq!(days[0].output_tokens, 2);
     h.handle.abort();
 }
