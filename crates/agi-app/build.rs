@@ -82,7 +82,49 @@ fn build_macos_swift_settings() {
     println!("cargo:rustc-link-lib=framework=Combine");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+    // The Rust linker does not inherit SwiftPM's search paths. Without the
+    // active toolchain's Swift compatibility libraries and clang_rt.osx the
+    // final agi-app link fails with `swiftCompatibility56` and
+    // `___isPlatformVersionAtLeast` undefined symbols.
+    for dir in macos_swift_link_dirs() {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    println!("cargo:rustc-link-arg=-lclang_rt.osx");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+}
+
+fn command_stdout(command: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(command).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()
+        .map(|text| text.trim().to_string())
+}
+
+fn macos_swift_link_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(swiftc) = command_stdout("xcrun", &["--find", "swiftc"]) {
+        let swiftc = PathBuf::from(swiftc);
+        if let Some(toolchain) = swiftc
+            .parent()
+            .and_then(|bin| bin.parent())
+            .and_then(|usr| usr.parent())
+        {
+            let swift_libs = toolchain.join("usr/lib/swift/macosx");
+            if swift_libs.is_dir() {
+                dirs.push(swift_libs);
+            }
+        }
+    }
+    if let Some(resource_dir) = command_stdout("xcrun", &["clang", "-print-resource-dir"]) {
+        let clang_runtime = PathBuf::from(resource_dir).join("lib/darwin");
+        if clang_runtime.is_dir() {
+            dirs.push(clang_runtime);
+        }
+    }
+    dirs
 }
 
 /// On a clean Windows checkout `cargo clippy` / `cargo test` compile in the
