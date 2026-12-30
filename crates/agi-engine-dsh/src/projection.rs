@@ -19,6 +19,8 @@
 //! The raw payload is still on the wire, so a field this build has never heard of
 //! costs a UI nicety, not correctness.
 
+use std::collections::HashMap;
+
 use agi_protocol::domain::{Record, RecordKind, ToolInfo};
 use serde_json::Value;
 
@@ -139,14 +141,46 @@ fn authorship(data: &Value) -> Authorship {
 
 /// The `{seq, time, type, data}` record inside a forwarded payload.
 ///
-/// The plugin forwards `{header, event}`, `session/page` answers
-/// `{type: "event", event}`, and a build that forwarded the record itself is read
-/// as the record, so one wire change cannot silently empty every conversation.
+/// The plugin forwards `{header, event}`, a history page (`session/page` or
+/// `session/events`) answers `{type: "event", event}`, and a build that forwarded
+/// the record itself is read as the record, so one wire change cannot silently
+/// empty every conversation.
 pub(crate) fn event_of(payload: &Value) -> Option<&Value> {
     match payload.get("event") {
         Some(event) if event.is_object() => Some(event),
         _ if payload.get("type").is_some() => Some(payload),
         _ => None,
+    }
+}
+
+/// Fill in `turn` on records whose DSH event did not carry one.
+///
+/// `user/message` is a `UserMessage` (`id`, `role`, `content`, `source`) on both
+/// DSH 0.3 and 0.4: the payload has no `data.turn`. The turn is the one opened
+/// by the nearest preceding `turn/start`. Without this, the conversation view
+/// groups by turn and drops the prompt.
+pub fn fill_missing_turns(records: &mut [Record], raw: &[Value]) {
+    let mut ordered: Vec<&Value> = raw.iter().filter_map(event_of).collect();
+    ordered.sort_by_key(|event| integer(event, "seq").unwrap_or(0));
+
+    let mut current: Option<u32> = None;
+    let mut by_seq: HashMap<i64, Option<u32>> = HashMap::new();
+    for event in ordered {
+        if event.get("type").and_then(Value::as_str) == Some("turn/start") {
+            current = number(event.get("data").unwrap_or(&Value::Null), "turn");
+        }
+        if let Some(seq) = integer(event, "seq") {
+            by_seq.insert(seq, current);
+        }
+    }
+
+    for record in records.iter_mut() {
+        if record.turn.is_some() {
+            continue;
+        }
+        if let Some(&Some(turn)) = by_seq.get(&record.seq) {
+            record.turn = Some(turn);
+        }
     }
 }
 
@@ -556,6 +590,82 @@ mod tests {
         .unwrap();
         assert_eq!(event.kind, RecordKind::UserMessage);
         assert_eq!(event.text.as_deref(), Some("hello"));
+    }
+
+    fn user_message_without_turn(seq: i64, text: &str) -> Value {
+        json!({
+            "type": "user/message",
+            "seq": seq,
+            "time": seq * 10,
+            "data": {
+                "id": "message-1",
+                "role": "user",
+                "source": { "kind": "user" },
+                "content": [{ "type": "text", "text": text }]
+            }
+        })
+    }
+
+    fn filled_user_turn(raw: &[Value]) -> Option<u32> {
+        let mut records: Vec<Record> = raw
+            .iter()
+            .filter_map(project)
+            .filter_map(|projected| projected.record())
+            .collect();
+        fill_missing_turns(&mut records, raw);
+        records
+            .iter()
+            .find(|record| record.kind == RecordKind::UserMessage)
+            .and_then(|record| record.turn)
+    }
+
+    #[test]
+    fn a_user_message_without_data_turn_is_still_a_person() {
+        // Measured shape on DSH 0.3 and 0.4: `user/message` is a UserMessage and
+        // does not carry `data.turn`. Projection keeps the prompt; the turn is
+        // filled from the surrounding `turn/start`.
+        let event = project(&user_message_without_turn(2, "hello")).unwrap();
+        assert_eq!(event.kind, RecordKind::UserMessage);
+        assert_eq!(event.text.as_deref(), Some("hello"));
+        assert_eq!(event.turn, None);
+    }
+
+    #[test]
+    fn fill_missing_turns_reads_a_wrapped_page_record() {
+        // Both `session/page` and `session/events` answer
+        // `{type:"event", event:{seq,time,type,data}}`.
+        let raw = vec![
+            json!({
+                "type": "event",
+                "event": { "type": "turn/start", "seq": 1, "time": 10, "data": { "turn": 1 } }
+            }),
+            json!({
+                "type": "event",
+                "event": user_message_without_turn(2, "Reply with exactly: linux-latest-ok")
+            }),
+            json!({
+                "type": "event",
+                "event": {
+                    "type": "turn/end", "seq": 3, "time": 30,
+                    "data": { "turn": 1, "reason": { "kind": "error" } }
+                }
+            }),
+        ];
+        assert_eq!(filled_user_turn(&raw), Some(1));
+    }
+
+    #[test]
+    fn fill_missing_turns_reads_a_bare_forwarded_record() {
+        // A plugin that forwarded the record itself, the older live-feed shape.
+        let raw = vec![
+            json!({ "type": "turn/start", "seq": 1, "time": 10, "data": { "turn": 4 } }),
+            user_message_without_turn(2, "hello"),
+            json!({
+                "type": "turn/end", "seq": 3, "time": 30,
+                "data": { "turn": 4, "reason": { "kind": "error" } }
+            }),
+        ];
+        assert_eq!(filled_user_turn(&raw), Some(4));
     }
 
     #[test]

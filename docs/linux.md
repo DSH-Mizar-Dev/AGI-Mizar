@@ -50,9 +50,12 @@ token）、执行 `systemctl --user daemon-reload`、启用并启动服务，然
 - DSH CLI 和 `dsh-mizar` 插件（DSH 引擎需要；没有时 Web UI 能打开，但 DSH 显示未连接）：
 
   ```sh
-  npm i -g @deepseek-ai/dsh@0.3.0-rc.2
-  dsh plugin --profile web add dsh-mizar@0.9.4
+  npm i -g @deepseek-ai/dsh@0.4.0-rc.1
+  dsh plugin --profile web add dsh-mizar@0.9.6
   ```
+
+  桌面端同时兼容旧组合 DSH `0.3.0-rc.2` + `dsh-mizar@0.9.4`：旧宿主用
+  `session/page`，新宿主用 `session/events`。插件 `0.9.6` 要求 DSH `0.4.0-rc.1`。
 
 - 构建时需要 Rust 与 Node/npm
 

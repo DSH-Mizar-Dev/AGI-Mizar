@@ -113,8 +113,14 @@ fn subscribe(&self) -> broadcast::Receiver<EngineEvent>;
 
 ```
 session/follow（流，只取第一帧）→ cursor
-session/page（unary，throughSeq = cursor）→ records
+session/events（unary，throughSeq = cursor）→ records
 ```
+
+DSH 0.3 仍把已弃用的 `session/page` 留作 `session/events` 的别名，请求和返回相同：
+`{address, throughSeq, beforeSeq?, maxMessages?}` → `{records, cursor, hasMore}`。
+DSH 从 0.3.0-rc.3 起移除了 `session/page`。桌面端按插件 hello 里的端点选择：有
+`session/events` 就用它，否则退回 `session/page`；hello 没列出时先试 `session/events`，
+遇到 `invocation-unavailable` 再试 `session/page`。
 
 只取 follow 的第一帧，然后取消。拉第二帧会唤醒冷会话的 agent——这是 0.8.x 实测出来的。
 

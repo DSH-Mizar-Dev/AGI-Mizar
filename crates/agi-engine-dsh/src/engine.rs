@@ -18,7 +18,7 @@
 //! pending call fails, every cached interaction is withdrawn, and the UI says so.
 //! The engine deliberately does not retry: it is not the one dialling.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -149,7 +149,7 @@ fn now_ms() -> i64 {
 
 /// How many messages one usage page asks for.
 ///
-/// `session/page` is a page, not a stream. Measured on this host, a page of two
+/// A history read is a page, not a stream. Measured on this host, a page of two
 /// thousand messages covers a whole session for all but three of 312, and the
 /// longest is 4675 messages.
 /// Records asked for per page while folding usage.
@@ -201,6 +201,15 @@ struct Inner {
     detail: Option<String>,
     plugin_version: Option<String>,
     endpoints: usize,
+    /// Endpoint names the plugin advertised at hello, used to pick a history
+    /// read (`session/events` vs the deprecated `session/page`).
+    endpoint_names: HashSet<String>,
+    /// The turn currently open on a session, filled from `turn/start`.
+    ///
+    /// DSH `user/message` payloads are a `UserMessage` and do not carry
+    /// `data.turn`, so a live prompt would otherwise be projected with
+    /// `turn: null` and disappear from the transcript grouping.
+    current_turn: HashMap<String, u32>,
 }
 
 impl Inner {
@@ -217,6 +226,8 @@ impl Inner {
             detail: None,
             plugin_version: None,
             endpoints: 0,
+            endpoint_names: HashSet::new(),
+            current_turn: HashMap::new(),
         }
     }
 }
@@ -231,6 +242,7 @@ fn forget_session(inner: &mut Inner, id: &str) {
     inner.records.remove(id);
     inner.jobs.remove(id);
     inner.model_selection.remove(id);
+    inner.current_turn.remove(id);
 }
 
 /// The DSH engine.
@@ -627,6 +639,7 @@ impl DshEngine {
             inner.out = Some(outgoing.clone());
             inner.plugin_version = Some(hello.plugin.version.clone());
             inner.endpoints = hello.endpoints.len();
+            inner.endpoint_names = hello.endpoints.iter().cloned().collect();
             inner.detail = Some(detail.clone());
         }
         tracing::info!(
@@ -690,6 +703,8 @@ impl DshEngine {
             let mut inner = self.inner();
             inner.out = None;
             inner.streams.clear();
+            inner.endpoint_names.clear();
+            inner.current_turn.clear();
             inner.detail = Some("plugin disconnected".to_string());
             (
                 std::mem::take(&mut inner.pending),
@@ -732,7 +747,11 @@ impl DshEngine {
         // up, and what keeps the first model selection from drawing a divider.
         self.note_jobs(&session_id, &event.payload);
         let model_notices = self.note_model_selection(&session_id, &event.payload);
-        if let Some(projected) = projection::project(&event.payload) {
+        self.note_turn(&session_id, &event.payload);
+        if let Some(mut projected) = projection::project(&event.payload) {
+            if projected.turn.is_none() {
+                projected.turn = self.inner().current_turn.get(&session_id).copied();
+            }
             self.apply(&session_id, projected);
         }
         for notice in model_notices {
@@ -748,6 +767,28 @@ impl DshEngine {
         let mut inner = self.inner();
         let bucket = inner.jobs.entry(session_id.to_string()).or_default();
         crate::jobs::upsert(bucket, task);
+    }
+
+    /// Remember the turn a live `turn/start` opened, so a following
+    /// `user/message` can inherit it.
+    fn note_turn(&self, session_id: &str, payload: &Value) {
+        let Some(event) = projection::event_of(payload) else {
+            return;
+        };
+        if event.get("type").and_then(Value::as_str) != Some("turn/start") {
+            return;
+        }
+        let Some(turn) = event
+            .get("data")
+            .and_then(|data| data.get("turn"))
+            .and_then(Value::as_u64)
+            .and_then(|turn| u32::try_from(turn).ok())
+        else {
+            return;
+        };
+        self.inner()
+            .current_turn
+            .insert(session_id.to_string(), turn);
     }
 
     /// Remember a `model/selection` and return the divider it earns, if any.
@@ -1091,12 +1132,16 @@ impl DshEngine {
         Ok(resolved)
     }
 
-    /// Read one raw page from DSH: the log cut from `follow`, then `page` below
-    /// it, as the plugin sent them.
+    /// Read one raw page from DSH: the log cut from `follow`, then a history
+    /// page below it, as the plugin sent them.
     ///
     /// Untouched records, because two callers need different halves of one: the
     /// conversation view reads what the projection keeps, and the usage fold
     /// reads the provider's `usage` object it drops.
+    ///
+    /// DSH 0.3 still exports `session/page` as a deprecated alias of
+    /// `session/events`. DSH 0.3.0-rc.3 removed `session/page`. Both methods
+    /// take the same `SessionPageRequest` and answer `{records, cursor, hasMore}`.
     async fn raw_page(
         &self,
         session: &SessionKey,
@@ -1129,9 +1174,7 @@ impl DshEngine {
         if let Some(before) = before {
             request["beforeSeq"] = json!(before);
         }
-        let page = self
-            .call("session/page", json!({ "request": request }))
-            .await?;
+        let page = self.read_history_page(request).await?;
 
         Ok(page
             .get("records")
@@ -1139,6 +1182,26 @@ impl DshEngine {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// Read one history page, preferring `session/events` when the host has it.
+    async fn read_history_page(&self, request: Value) -> Result<Value, EngineError> {
+        let advertised = self.inner().endpoint_names.clone();
+        let (primary, fallback) = history_read_plan(&advertised);
+        match self
+            .call(primary, json!({ "request": request.clone() }))
+            .await
+        {
+            Ok(page) => Ok(page),
+            Err(error) => {
+                if let Some(fallback) = fallback {
+                    if is_missing_history_endpoint(&error) {
+                        return self.call(fallback, json!({ "request": request })).await;
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Read one page of records for the conversation view.
@@ -1155,6 +1218,10 @@ impl DshEngine {
             .filter_map(projection::project)
             .filter_map(|projected| projected.record())
             .collect();
+        projection::fill_missing_turns(&mut records, &raw);
+        if let Some(turn) = records.iter().rev().find_map(|record| record.turn) {
+            self.inner().current_turn.insert(session.id.clone(), turn);
+        }
         let switches = {
             let mut inner = self.inner();
             let previous = inner.model_selection.get(&session.id).cloned();
@@ -1617,6 +1684,39 @@ fn read_pressure(value: &Value) -> Option<ContextPressure> {
         used,
         percent: (used as f64 / window as f64) * 100.0,
     })
+}
+
+/// The history method to call, and the one to try if that method is gone.
+///
+/// Capability probe first: the plugin's hello lists every Remote method the
+/// host currently exports. Prefer `session/events` because that is the method
+/// DSH kept; keep `session/page` for a host that only has the old alias. When
+/// hello named neither, try `session/events` and fall back to `session/page`.
+fn history_read_plan(advertised: &HashSet<String>) -> (&'static str, Option<&'static str>) {
+    let has_events = advertised.contains(HISTORY_EVENTS);
+    let has_page = advertised.contains(HISTORY_PAGE);
+    match (has_events, has_page) {
+        (true, true) => (HISTORY_EVENTS, Some(HISTORY_PAGE)),
+        (true, false) => (HISTORY_EVENTS, None),
+        (false, true) => (HISTORY_PAGE, None),
+        (false, false) => (HISTORY_EVENTS, Some(HISTORY_PAGE)),
+    }
+}
+
+/// The current history method, and the deprecated alias DSH 0.3 still exported.
+const HISTORY_EVENTS: &str = "session/events";
+const HISTORY_PAGE: &str = "session/page";
+
+/// `true` when the host refused the call because that Remote method is gone.
+fn is_missing_history_endpoint(error: &EngineError) -> bool {
+    match error {
+        EngineError::Upstream { code, message, .. } => {
+            code.contains("invocation-unavailable")
+                || message.contains("invocation-unavailable")
+                || message.contains("no active Remote method")
+        }
+        _ => false,
+    }
 }
 
 /// Whether a failure is "the host is still composing" rather than a real error.
@@ -3248,13 +3348,14 @@ mod cache_record_tests {
 
 #[cfg(test)]
 mod session_feed_tests {
-    use super::{forget_session, DshEngine};
+    use super::{forget_session, history_read_plan, DshEngine};
     use agi_engine::{BackgroundTaskStatus, Engine, EngineError};
     use agi_protocol::domain::RecordKind;
     use agi_protocol::engine::EngineId;
     use agi_protocol::link::EventFrame;
     use agi_protocol::SessionKey;
     use serde_json::{json, Value};
+    use std::collections::HashSet;
 
     fn event(session: &str, seq: i64, kind: &str, data: Value) -> EventFrame {
         EventFrame {
@@ -3411,6 +3512,52 @@ mod session_feed_tests {
             assert!(!inner.jobs.contains_key("s1"));
             assert!(!inner.sessions.contains_key("s1"));
             assert!(!inner.records.contains_key("s1"));
+            assert!(!inner.current_turn.contains_key("s1"));
         }
+    }
+
+    #[test]
+    fn history_plan_prefers_events_when_the_host_exports_them() {
+        let both = HashSet::from(["session/events".to_string(), "session/page".to_string()]);
+        assert_eq!(
+            history_read_plan(&both),
+            ("session/events", Some("session/page"))
+        );
+
+        let events_only = HashSet::from(["session/events".to_string()]);
+        assert_eq!(history_read_plan(&events_only), ("session/events", None));
+
+        let page_only = HashSet::from(["session/page".to_string()]);
+        assert_eq!(history_read_plan(&page_only), ("session/page", None));
+
+        let unknown = HashSet::new();
+        assert_eq!(
+            history_read_plan(&unknown),
+            ("session/events", Some("session/page"))
+        );
+    }
+
+    #[test]
+    fn a_live_user_message_inherits_the_open_turn() {
+        let engine = DshEngine::new("tok");
+        engine.on_event(event("s1", 1, "turn/start", json!({ "turn": 1 })));
+        engine.on_event(event(
+            "s1",
+            2,
+            "user/message",
+            json!({
+                "id": "message-1",
+                "role": "user",
+                "source": { "kind": "user" },
+                "content": [{ "type": "text", "text": "hello" }]
+            }),
+        ));
+        let records = engine.inner().records.get("s1").cloned().unwrap();
+        let user = records
+            .iter()
+            .find(|record| record.kind == RecordKind::UserMessage)
+            .expect("the prompt");
+        assert_eq!(user.text.as_deref(), Some("hello"));
+        assert_eq!(user.turn, Some(1));
     }
 }
